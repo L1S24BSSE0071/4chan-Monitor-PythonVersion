@@ -275,3 +275,146 @@ class GuiHelperTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SecurityAndReliabilityTest(unittest.TestCase):
+    def test_lookalike_credentials_and_foreign_urls_rejected(self):
+        text = "\n".join([
+            "https://boards.4chan.org.evil.example/g/thread/1",
+            "https://user:pass@boards.4chan.org/g/thread/2",
+            "https://example.com/g/thread/3",
+            "ftp://boards.4chan.org/g/thread/4",
+            "--config=/tmp/evil",
+            "https://boards.4chan.org/g/thread/5/slug?x=1#y",
+            "http://boards.4channel.org/a/thread/6",
+        ])
+        self.assertEqual(
+            monitor.parse_urls(text),
+            [
+                "https://boards.4chan.org/g/thread/5",
+                "https://boards.4chan.org/a/thread/6",
+            ],
+        )
+
+    def test_stats_values_capped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "stats.txt"
+            path.write_text("TOTAL_SUCCESS=999999999999999999\nTOTAL_CYCLES=-5\n")
+            stats = monitor.load_stats_from(path)
+            self.assertEqual(stats["TOTAL_SUCCESS"], monitor.MAX_STATS_VALUE)
+            self.assertEqual(stats["TOTAL_CYCLES"], 0)
+
+    def test_oversized_queue_file_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "threads.txt"
+            path.write_bytes(b"x" * (monitor.MAX_QUEUE_BYTES + 1))
+            self.assertIsNone(monitor.read_urls(path))
+
+    def test_log_failure_rotates_and_sanitises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cfg = monitor.CFG
+            monitor.CFG = replace(old_cfg, fail_log=Path(tmp) / "failures.txt")
+            try:
+                monitor.CFG.fail_log.write_text(
+                    "old line\n" * 200_000, encoding="utf-8"
+                )
+                monitor.log_failure("boom\ninjected second line")
+                content = monitor.CFG.fail_log.read_text(encoding="utf-8")
+            finally:
+                monitor.CFG = old_cfg
+            self.assertLess(len(content), monitor.FAIL_LOG_MAX_BYTES)
+            self.assertIn("boom injected second line", content)
+            self.assertNotIn("\ninjected", content)
+
+    def test_disk_full_stops_instead_of_retrying(self):
+        counters = {}
+        result = monitor.RunResult(
+            4, err="[download][error] OSError: [Errno 28] No space left on device"
+        )
+        monitor.stop_event.clear()
+        try:
+            with mock.patch.object(monitor, "run_gallery_dl", return_value=result), \
+                    mock.patch.object(monitor, "wait_if_paused"), \
+                    mock.patch.object(monitor, "log_failure"):
+                ok = monitor.process_thread(
+                    "https://boards.4chan.org/g/thread/1", "NORMAL", False,
+                    counters, [], 0,
+                )
+            self.assertFalse(ok)
+            self.assertTrue(monitor.stop_event.is_set())
+            self.assertEqual(counters["CYCLE_FAILED"], 1)
+        finally:
+            monitor.stop_event.clear()
+
+    def test_dry_run_modifies_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            queue = folder / "threads_4chan.txt"
+            drop = folder / "new_4chan.txt"
+            queue.write_text("not a url\nhttps://boards.4chan.org/g/thread/1\n")
+            drop.write_text("https://boards.4chan.org/g/thread/2\n")
+            before = {p.name: p.read_bytes() for p in folder.iterdir()}
+            code = monitor.main(
+                ["--dry-run", "--loops", "1", "--no-clear", "--no-pause", "--quiet"],
+                working_directory=folder,
+            )
+            after = {p.name: p.read_bytes() for p in folder.iterdir()}
+            self.assertEqual(code, 0)
+            self.assertEqual(before, after)
+
+    def test_quiet_suppresses_info_not_warnings(self):
+        import io
+
+        out = io.StringIO()
+        old_quiet = monitor.QUIET
+        monitor.QUIET = True
+        try:
+            with mock.patch.object(monitor.sys, "stdout", out):
+                monitor.cprint("info line", "white")
+                monitor.cprint("warn line", "yellow")
+        finally:
+            monitor.QUIET = old_quiet
+        self.assertNotIn("info line", out.getvalue())
+        self.assertIn("warn line", out.getvalue())
+
+
+class GuiHardeningTest(unittest.TestCase):
+    def test_settings_validation(self):
+        clean = gui._valid_settings({
+            "theme": "dark",
+            "data_dir": 123,
+            "check_updates": "false",
+            "use_archive": True,
+            "cycles": "999999999",
+            "unknown": "x",
+        })
+        self.assertEqual(clean, {"theme": "dark", "use_archive": True})
+        self.assertEqual(gui._valid_settings({"cycles": 5}), {"cycles": "5"})
+        self.assertEqual(gui._valid_settings("nope"), {})
+
+    def test_corrupt_settings_file_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            path.write_text("{not json", encoding="utf-8")
+            with mock.patch.object(gui, "settings_path", return_value=path):
+                self.assertEqual(gui.load_settings(), {})
+
+    def test_download_path_containment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "work"
+            base.mkdir()
+            inside = base / "gallery-dl" / "a.jpg"
+            inside.parent.mkdir()
+            inside.write_bytes(b"x")
+            outside = Path(tmp) / "secret.txt"
+            outside.write_bytes(b"x")
+            self.assertTrue(gui._is_within(base, inside))
+            self.assertFalse(gui._is_within(base, outside))
+            self.assertFalse(gui._is_within(base, base / ".." / "secret.txt"))
+
+    def test_queue_writer_pending_capped(self):
+        import queue as queue_module
+
+        writer = gui.QueueWriter(queue_module.Queue())
+        writer.write("x" * 300_000)
+        self.assertLessEqual(len(writer.pending), 100_000)

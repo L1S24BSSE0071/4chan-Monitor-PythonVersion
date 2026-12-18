@@ -71,19 +71,49 @@ def settings_path() -> Path:
     return base / "4chan-thread-monitor" / "settings.json"
 
 
+MAX_SETTINGS_BYTES = 64 * 1024
+MAX_CYCLES = 100_000
+
+
+def _valid_settings(data: object) -> dict:
+    """Keep only known keys with sane types/values from settings.json."""
+    if not isinstance(data, dict):
+        return {}
+    clean: dict = {}
+    if data.get("theme") in THEMES:
+        clean["theme"] = data["theme"]
+    if isinstance(data.get("data_dir"), str) and len(data["data_dir"]) <= 1024:
+        clean["data_dir"] = data["data_dir"]
+    for key in ("check_updates", "use_archive"):
+        if isinstance(data.get(key), bool):
+            clean[key] = data[key]
+    cycles = data.get("cycles")
+    if isinstance(cycles, int) and not isinstance(cycles, bool):
+        cycles = str(cycles)
+    if isinstance(cycles, str) and cycles.isdigit() and int(cycles) <= MAX_CYCLES:
+        clean["cycles"] = cycles
+    return clean
+
+
 def load_settings() -> dict:
     try:
-        data = json.loads(settings_path().read_text(encoding="utf-8"))
+        path = settings_path()
+        if path.stat().st_size > MAX_SETTINGS_BYTES:
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    return data if isinstance(data, dict) else {}
+    return _valid_settings(data)
 
 
 def save_settings(data: dict) -> None:
+    """Atomic settings write: a crash mid-save can't corrupt the file."""
     path = settings_path()
     with contextlib.suppress(OSError):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(_valid_settings(data), indent=2), encoding="utf-8")
+        os.replace(tmp, path)
 
 
 def enable_high_dpi() -> None:
@@ -106,15 +136,30 @@ class Tooltip:
         self.widget = widget
         self.text = text
         self.tip: Optional[tk.Toplevel] = None
-        widget.bind("<Enter>", self._show, add="+")
+        self._after_id = None
+        widget.bind("<Enter>", self._schedule, add="+")
         widget.bind("<Leave>", self._hide, add="+")
         widget.bind("<ButtonPress>", self._hide, add="+")
 
+    def _schedule(self, _event=None) -> None:
+        self._cancel()
+        self._after_id = self.widget.after(500, self._show)
+
+    def _cancel(self) -> None:
+        if self._after_id is not None:
+            with contextlib.suppress(tk.TclError):
+                self.widget.after_cancel(self._after_id)
+            self._after_id = None
+
     def _show(self, _event=None) -> None:
+        self._after_id = None
         if self.tip is not None:
             return
         x = self.widget.winfo_rootx() + 12
         y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        # Keep the tip on screen near the right/bottom edges.
+        x = min(x, max(0, self.widget.winfo_screenwidth() - 320))
+        y = min(y, max(0, self.widget.winfo_screenheight() - 60))
         self.tip = tk.Toplevel(self.widget)
         self.tip.wm_overrideredirect(True)
         self.tip.wm_geometry(f"+{x}+{y}")
@@ -129,9 +174,18 @@ class Tooltip:
         ).pack()
 
     def _hide(self, _event=None) -> None:
+        self._cancel()
         if self.tip is not None:
             self.tip.destroy()
             self.tip = None
+
+
+def _is_within(base: Path, path: Path) -> bool:
+    """True when resolved ``path`` is ``base`` or inside it."""
+    try:
+        return path.resolve().is_relative_to(base.resolve())
+    except (OSError, ValueError):
+        return False
 
 
 class QueueWriter:
@@ -150,6 +204,9 @@ class QueueWriter:
     def write(self, text: str) -> int:
         with self._lock:
             self.pending += text
+            if len(self.pending) > 100_000:
+                # A single endless line must not grow memory without bound.
+                self.pending = self.pending[-100_000:]
             while "\n" in self.pending:
                 line, self.pending = self.pending.split("\n", 1)
                 self._emit_status(line.rstrip("\r"))
@@ -249,14 +306,11 @@ class MonitorGUI:
         self.stats_summary = tk.StringVar(value="")
         self.downloaded_files_label = tk.StringVar(value="No files yet")
         self.url = tk.StringVar()
-        saved_cycles = self.settings.get("cycles", "0")
-        self.cycles = tk.StringVar(
-            value=str(saved_cycles) if str(saved_cycles).isdigit() else "0"
-        )
+        self.cycles = tk.StringVar(value=self.settings.get("cycles", "0"))
         self._url_placeholder = "Paste one or more thread URLs, then Add (Enter = normal queue)"
         self._url_placeholder_active = False
 
-        root.title("4chan Thread Monitor")
+        root.title(f"4chan Thread Monitor v{self.monitor.VERSION}")
         screen_width = root.winfo_screenwidth()
         screen_height = root.winfo_screenheight()
         width = min(
@@ -452,7 +506,7 @@ class MonitorGUI:
         )
         self.cycles_label.grid(row=0, column=2, sticky="e", padx=(18, 8))
         self.cycles_entry = ttk.Spinbox(
-            options, from_=0, to=100000, width=8, textvariable=self.cycles
+            options, from_=0, to=MAX_CYCLES, width=8, textvariable=self.cycles
         )
         self.cycles_entry.grid(row=0, column=3, sticky="w")
 
@@ -756,6 +810,11 @@ class MonitorGUI:
         self.theme_button.configure(
             text="Dark mode" if self.theme_name == "light" else "Light mode"
         )
+        self.url_entry.configure(
+            foreground=self.colors["muted"]
+            if self._url_placeholder_active
+            else self.colors["text"]
+        )
         self._persist_settings()
 
     def _bind_shortcuts(self) -> None:
@@ -825,6 +884,16 @@ class MonitorGUI:
             )
             return
         path = Path(self.downloaded_files_view.item(selection[0], "values")[0])
+        if path.suffix.lower() in {
+            ".exe", ".com", ".bat", ".cmd", ".vbs", ".js", ".jse",
+            ".ps1", ".msi", ".scr", ".hta", ".lnk", ".jar",
+        }:
+            messagebox.showerror(
+                "Refusing to open",
+                "This looks like an executable or script, not downloaded "
+                f"media, so it will not be opened:\n{path}",
+            )
+            return
         if not path.is_file():
             messagebox.showerror("File not found", f"This file no longer exists:\n{path}")
             return
@@ -865,8 +934,14 @@ class MonitorGUI:
             path = candidate.resolve(strict=True)
             if not path.is_file():
                 return
+            # Only ever list files inside the working folder. A crafted
+            # gallery-dl output line must not surface arbitrary local
+            # files (which double-click would then open).
+            base = (self.active_directory or Path.cwd()).resolve()
+            if not _is_within(base, path):
+                return
             size = path.stat().st_size
-        except OSError:
+        except (OSError, ValueError):
             return
 
         display_path = str(path)
@@ -898,6 +973,9 @@ class MonitorGUI:
         children = self.downloaded_files_view.get_children()
         if len(children) > 200:
             self.downloaded_files_view.delete(children[-1])
+        while len(self.downloaded_sizes) > 5000:
+            # Totals keep counting; only the per-file size cache is capped.
+            self.downloaded_sizes.pop(next(iter(self.downloaded_sizes)))
         self.downloaded_files_view.see(item)
 
     def _update_downloaded_label(self) -> None:
@@ -1057,8 +1135,10 @@ class MonitorGUI:
         if not parsed:
             messagebox.showerror(
                 "Invalid URL",
-                "Enter at least one valid HTTP(S) thread URL.\n"
-                "Example: https://boards.4chan.org/g/thread/123456789",
+                "Enter at least one valid 4chan thread URL.\n"
+                "Example: https://boards.4chan.org/g/thread/123456789\n\n"
+                "Other sites, board index pages and lookalike hosts are "
+                "not accepted.",
             )
             return
         try:
@@ -1121,6 +1201,12 @@ class MonitorGUI:
         if not selected:
             return
         selected_urls = {listbox.get(index) for index in selected}
+        if not messagebox.askyesno(
+            "Remove threads",
+            f"Remove {len(selected_urls)} thread(s) from the {queue_name} queue?",
+            parent=self.root,
+        ):
+            return
         try:
             urls = self._read_queue(queue_name)
             remaining = [url for url in urls if url not in selected_urls]
@@ -1186,10 +1272,10 @@ class MonitorGUI:
 
         try:
             cycles = int(self.cycles.get())
-            if cycles < 0:
+            if cycles < 0 or cycles > MAX_CYCLES:
                 raise ValueError
         except (tk.TclError, ValueError):
-            messagebox.showerror("Invalid cycle count", "Enter a whole number of 0 or more.")
+            messagebox.showerror("Invalid cycle count", "Enter a whole number from 0 to {MAX_CYCLES}.")
             return
         args = ["--loops", str(cycles), "--no-clear", "--no-pause"]
         if not self.check_updates.get():
@@ -1366,7 +1452,7 @@ class MonitorGUI:
     def _drain_events(self) -> None:
         exited = False
         try:
-            for _ in range(300):
+            for _ in range(1000):
                 try:
                     kind, value = self.events.get_nowait()
                 except queue.Empty:

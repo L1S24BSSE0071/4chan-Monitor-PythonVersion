@@ -1,3 +1,82 @@
+# Polish notes - v1.1.1 (2026-12-18)
+
+Second, deeper audit pass after v1.1.0 shipped. Stdlib only, as before.
+
+## Security / input hardening
+- **Only genuine 4chan thread URLs are accepted now.** Lookalike hosts
+  (`boards.4chan.org.evil.example`), embedded credentials
+  (`user:pass@boards.4chan.org`), other sites, non-http(s) schemes and
+  option-like strings are rejected; accepted URLs are normalised to
+  `https://boards.4chan.org/<board>/thread/<id>`. Queue sanitising
+  reports how many lines were dropped for this reason. Note: any
+  non-4chan URLs previously kept in a queue file will be removed on
+  the next startup (with the warning above).
+- `gallery-dl` is invoked with `--` before the URL, so a URL can never
+  be parsed as a command-line option.
+- The GUI only lists downloaded files **inside the working folder**
+  (a crafted gallery-dl output line can't surface arbitrary local
+  files) and refuses to open executables/scripts on double-click.
+- Settings file: known keys only, strict types (a `"false"` string no
+  longer reads as true), size cap, atomic save. Queue files are
+  size/URL-count capped; stats values are capped; the PyPI update
+  check caps its response size.
+- Failure-log entries are single-line (no log injection) and the log
+  rotates at 1 MiB instead of growing forever.
+
+## Reliability
+- **Dry-run now modifies nothing**: no queue sanitising, no drop-box
+  merge (drop-box URLs are previewed), no stats, no lock file.
+- **Disk full stops the run** with a clear message instead of retrying
+  every thread against a full drive.
+- gallery-dl output is read tail-capped (4 MiB) for classification, so
+  a huge thread can't exhaust memory; the GUI event drain and
+  downloaded-size cache are capped; a single endless stdout line
+  can't grow the GUI writer buffer without bound.
+- Console output survives legacy Windows encodings (cp1252) by
+  replacing unencodable characters instead of dropping the line.
+- Stale temp cleanup only removes temps older than an hour.
+
+## GUI / CLI polish
+- Removing queued threads asks for confirmation (Delete key included).
+- Tooltips appear after a short delay and stay on screen at edges.
+- Window title shows the version; theme toggle also recolours the URL
+  placeholder; cycle count is capped and validated consistently;
+  invalid-URL message explains only 4chan thread URLs are accepted.
+- New `--quiet` flag: suppresses routine progress, keeps warnings,
+  errors and summary counters.
+
+## Repo / CI
+- `.gitignore` now covers all runtime files (queues, logs, stats,
+  lock, `gallery-dl/` downloads, `*.part`) so they can't be committed
+  by accident.
+- README badges (CI, Python, license) and accuracy updates.
+- CI finalized: checkout v6 / setup-python v5, Windows + Ubuntu,
+  Python 3.9 (documented minimum; Linux job pins ubuntu-24.04 because
+  ubuntu-latest/26.04 has no 3.9 build) and 3.12, concurrency
+  cancellation, 15-minute timeout, least-privilege permissions,
+  Ruff range-pinned. Dependabot also watches pip now.
+- The workflow file itself still needs a one-time manual upload via
+  the GitHub web UI (the Muse GitHub App lacks workflows permission);
+  the CI badge activates after that.
+
+## Verification (Linux VM, Windows target)
+- `py_compile` clean; Ruff clean; `--self-test` 24/24.
+- Unit tests: 30 pass (19 from v1.1.0 + 11 new: URL rejection,
+  stats/queue caps, log rotation, disk-full stop, dry-run purity,
+  quiet mode, settings validation, download containment).
+- GUI smoke under Xvfb (1100x820 and 720x520, light + dark): add,
+  theme toggle, remove confirmation decline/accept, download
+  containment all behave.
+- CI steps simulated locally in order: lint, compile, self-test,
+  unit tests.
+
+## Still to verify on Windows (Zohaib)
+- Same list as v1.1.0, plus: first CI run after uploading
+  `.github/workflows/ci.yml`, and queue files containing old
+  non-4chan URLs being dropped with the new warning.
+
+---
+
 # Polish notes - v1.1.0 (2026-12-18)
 
 Fix-and-polish pass over the CLI (`4chan-Monitor.py`) and GUI

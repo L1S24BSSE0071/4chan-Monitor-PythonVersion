@@ -27,7 +27,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 
 @dataclass(frozen=True)
@@ -58,7 +58,18 @@ CFG = Config()
 URL_RE = re.compile(r"^https?://[^\s/]+", re.IGNORECASE)
 WS_RE = re.compile(r"\s+")
 NOT_PRINTABLE_RE = re.compile(r"[^\x20-\x7E]+")
-THREAD_RE = re.compile(r"^https?://boards\.4chan(?:nel)?\.org/([a-z0-9]+)/thread/(\d+)(?:[/?#]|$)", re.IGNORECASE)
+THREAD_RE = re.compile(
+    r"^https?://boards\.4chan(?:nel)?\.org/([a-z0-9]{1,10})/thread/(\d{1,12})(?:[/?#]|$)",
+    re.IGNORECASE,
+)
+# Resource caps: queue/settings/stats files are user-editable, so never
+# let a corrupt or hostile file exhaust memory or wedge the UI.
+MAX_QUEUE_URLS = 10_000
+MAX_QUEUE_BYTES = 5 * 1024 * 1024
+MAX_STATS_VALUE = 999_999_999
+MAX_LOG_BYTES = 4 * 1024 * 1024
+FAIL_LOG_MAX_BYTES = 1024 * 1024
+QUIET = False
 
 ARCHIVE_MAP = {
     "desuarchive.org": {
@@ -123,14 +134,24 @@ USE_COLOR = _enable_ansi()
 
 
 def cprint(msg: str = "", color: str = "white") -> None:
+    if QUIET and color not in ("red", "yellow"):
+        return
     if USE_COLOR:
         msg = f"{COLORS.get(color, '')}{msg}{COLORS['reset']}"
     stream = sys.stdout
     if stream is None:
         return
-    with contextlib.suppress(BrokenPipeError, OSError, ValueError):
+    try:
         stream.write(msg + "\n")
         stream.flush()
+    except UnicodeEncodeError:
+        # Legacy Windows consoles (cp1252) choke on emoji/CJK in paths.
+        encoding = getattr(stream, "encoding", None) or "utf-8"
+        with contextlib.suppress(BrokenPipeError, OSError, ValueError):
+            stream.write(msg.encode(encoding, "replace").decode(encoding) + "\n")
+            stream.flush()
+    except (BrokenPipeError, OSError, ValueError):
+        pass
 
 
 def press_any_key_to_exit() -> None:
@@ -266,7 +287,16 @@ def cleanup_stale_temp() -> None:
         p.parent
         for p in (CFG.list_file, CFG.log_file, CFG.new_box, CFG.priority_box, CFG.pause_file, CFG.stats_file, CFG.fail_log)
     }
-    temp_files = [p for d in dirs if d.exists() for p in d.glob(".*_4chan.txt.*.tmp")]
+    cutoff = time.time() - 3600
+    temp_files = []
+    for d in dirs:
+        if not d.exists():
+            continue
+        for p in d.glob(".*_4chan.txt.*.tmp"):
+            # Never delete a temp another process may still be writing.
+            with contextlib.suppress(OSError):
+                if p.stat().st_mtime < cutoff:
+                    temp_files.append(p)
     for p in (*temp_files, err_file):
         with contextlib.suppress(OSError):
             p.unlink()
@@ -301,14 +331,14 @@ def _extract_url(line: str) -> Optional[str]:
         return None
     # Strip sentence punctuation pasted around a link, e.g. "(https://.../123)."
     u = tokens[0].lstrip("([{").rstrip(").,;:!?]}")
-    m_url = URL_RE.match(u)
-    if not m_url:
-        return None
-    u = m_url.group(0).lower() + u[m_url.end():]
     m_th = THREAD_RE.match(u)
-    if m_th:
-        u = u[:m_th.start(2)].lower() + u[m_th.start(2):]
-    return u
+    if not m_th:
+        # Only genuine 4chan thread URLs are accepted. This rejects
+        # lookalike hosts, embedded credentials, non-4chan URLs and
+        # anything that could smuggle options into gallery-dl.
+        return None
+    board, tid = m_th.group(1).lower(), m_th.group(2)
+    return f"https://boards.4chan.org/{board}/thread/{tid}"
 
 
 def parse_urls(text: str) -> List[str]:
@@ -322,6 +352,8 @@ def parse_urls(text: str) -> List[str]:
         if key not in seen:
             seen.add(key)
             out.append(cleaned)
+            if len(out) >= MAX_QUEUE_URLS:
+                break
     return out
 
 
@@ -333,6 +365,8 @@ def _decode_bytes(raw: bytes) -> str:
 
 def read_urls(path: Path) -> Optional[List[str]]:
     try:
+        if path.stat().st_size > MAX_QUEUE_BYTES:
+            return None
         return parse_urls(_decode_bytes(path.read_bytes()))
     except FileNotFoundError:
         return []
@@ -383,7 +417,10 @@ def check_pypi_update(ver_raw: str) -> None:
             headers={"User-Agent": f"4chan-monitor/{VERSION}"},
         )
         with urllib.request.urlopen(req, timeout=5) as resp:
-            latest = json.loads(resp.read().decode())["info"]["version"]
+            payload = resp.read(1024 * 1024)
+        latest = json.loads(payload.decode())["info"]["version"]
+        if not isinstance(latest, str):
+            raise ValueError("unexpected version payload")
         if _version_tuple(latest) > _version_tuple(ver):
             cprint(f"[UPDATE] gallery-dl {latest} available (you have {ver}) -> pip install -U gallery-dl", "yellow")
         else:
@@ -393,21 +430,40 @@ def check_pypi_update(ver_raw: str) -> None:
     print()
 
 
-def sanitize_list() -> None:
-    cleanup_stale_temp()
-    if CFG.priority_box.exists():
-        prio_urls = read_urls(CFG.priority_box)
-        if prio_urls is not None:
-            safe_write(CFG.priority_box, "\n".join(prio_urls) + ("\n" if prio_urls else ""))
-    if not CFG.list_file.exists():
-        return
-    urls = read_urls(CFG.list_file)
-    if urls is None:
-        cprint(f"[WARN] {CFG.list_file} is unreadable right now; skipping sanitize", "yellow")
-        return
-    if safe_write(CFG.list_file, "\n".join(urls) + ("\n" if urls else "")):
-        cprint(f"[STARTUP] List sanitized: {len(urls)} URLs", "green")
-        print()
+def _dropped_line_count(path: Path, kept: int) -> int:
+    """Non-blank, non-comment lines that did not survive parsing."""
+    try:
+        raw = _decode_bytes(path.read_bytes())
+    except OSError:
+        return 0
+    meaningful = [
+        ln for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")
+    ]
+    return max(0, len(meaningful) - kept)
+
+
+def sanitize_list(dry_run: bool = False) -> None:
+    if not dry_run:
+        cleanup_stale_temp()
+    for path in (CFG.priority_box, CFG.list_file):
+        if not path.exists():
+            continue
+        urls = read_urls(path)
+        if urls is None:
+            cprint(f"[WARN] {path} is unreadable right now; skipping sanitize", "yellow")
+            continue
+        dropped = _dropped_line_count(path, len(urls))
+        if dropped:
+            cprint(
+                f"[WARN] {path.name}: {dropped} line(s) are not valid 4chan "
+                "thread URLs and will be removed",
+                "yellow",
+            )
+        if dry_run:
+            cprint(f"[DRY-RUN] {path.name}: {len(urls)} URLs (not modified)", "gray")
+        elif safe_write(path, "\n".join(urls) + ("\n" if urls else "")):
+            cprint(f"[STARTUP] {path.name} sanitized: {len(urls)} URLs", "green")
+    print()
 
 
 DEFAULT_STATS = {
@@ -441,7 +497,7 @@ def load_stats_from(path: Path) -> Dict[str, int]:
         k = k.strip()
         if sep and k in stats:
             with contextlib.suppress(ValueError):
-                stats[k] = max(0, int(v.strip()))
+                stats[k] = min(MAX_STATS_VALUE, max(0, int(v.strip())))
     return stats
 
 
@@ -538,7 +594,7 @@ def run_gallery_dl(url: str) -> RunResult:
     if stop_requested():
         return RunResult(-1, interrupted=True)
     err_path = CFG.log_file.with_name(CFG.log_file.name + ".err")
-    cmd = ["gallery-dl", "--sleep-request", CFG.sleep_request, url]
+    cmd = ["gallery-dl", "--sleep-request", CFG.sleep_request, "--", url]
     popen_kw = (
         {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
         if os.name == "nt"
@@ -661,9 +717,9 @@ def run_gallery_dl(url: str) -> RunResult:
         err_bytes = b""
         if output_opened:
             with contextlib.suppress(OSError):
-                out_bytes = CFG.log_file.read_bytes()
+                out_bytes = _read_tail(CFG.log_file)
             with contextlib.suppress(OSError):
-                err_bytes = err_path.read_bytes()
+                err_bytes = _read_tail(err_path)
                 if err_bytes:
                     with CFG.log_file.open("ab") as f:
                         f.write(err_bytes)
@@ -677,6 +733,15 @@ def run_gallery_dl(url: str) -> RunResult:
         err_bytes.decode("utf-8", "replace"),
         timed_out=timed_out,
     )
+
+
+def _read_tail(path: Path, limit: int = MAX_LOG_BYTES) -> bytes:
+    """Last ``limit`` bytes of a file (classification only needs the tail)."""
+    with path.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - limit))
+        return f.read()
 
 
 def combined_output(res: RunResult) -> str:
@@ -724,10 +789,18 @@ def last_error_line(err: str) -> str:
 
 def log_failure(msg: str) -> None:
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with contextlib.suppress(OSError), CFG.fail_log.open(
-        "a", encoding="utf-8", newline="\n"
-    ) as f:
-        f.write(f"[{ts}] {msg}\n")
+    clean = " ".join(str(msg).splitlines())[:500]
+    with contextlib.suppress(OSError):
+        if (
+            CFG.fail_log.exists()
+            and CFG.fail_log.stat().st_size > FAIL_LOG_MAX_BYTES
+        ):
+            tail = _read_tail(CFG.fail_log, FAIL_LOG_MAX_BYTES // 2)
+            atomic_write(
+                CFG.fail_log, tail.decode("utf-8", "replace").split("\n", 1)[-1]
+            )
+        with CFG.fail_log.open("a", encoding="utf-8", newline="\n") as f:
+            f.write(f"[{ts}] {clean}\n")
 
 
 def try_archive_fallback(url: str, counters: Dict[str, int]) -> Optional[bool]:
@@ -785,7 +858,7 @@ def process_thread(
         return False
     cprint(f"[{label}] {url}", "white")
     if dry_run:
-        cprint(f'  [DRY-RUN] gallery-dl --sleep-request {CFG.sleep_request} "{url}"', "yellow")
+        cprint(f'  [DRY-RUN] gallery-dl --sleep-request {CFG.sleep_request} -- "{url}"', "yellow")
         print()
         counters["CYCLE_SKIPPED"] += 1
         return True
@@ -806,6 +879,13 @@ def process_thread(
             print()
             counters["CYCLE_FAILED"] += 1
             return True
+        if "no space left" in combined_output(res).lower():
+            log_failure(f"DISK FULL: {url}")
+            cprint("  [FATAL] Disk full - stopping so downloads are not "
+                   "repeatedly retried against a full drive", "red")
+            counters["CYCLE_FAILED"] += 1
+            stop_event.set()
+            return False
         kind = classify(res)
         if kind in ("ok", "partial"):
             if kind == "partial":
@@ -1042,6 +1122,18 @@ def run_self_test() -> int:
         ),
         ("last_error_line includes downloader warning context", "ReadTimeoutError" in last_error_line(mixed_dl_err)),
         (
+            "parse: lookalike hosts, credentials and non-4chan URLs rejected",
+            parse_urls(
+                "https://boards.4chan.org.evil.example/g/thread/1\n"
+                "https://user:pass@boards.4chan.org/g/thread/2\n"
+                "https://example.com/g/thread/3\n"
+                "ftp://boards.4chan.org/g/thread/4\n"
+                "--config-evil\n"
+                "https://boards.4chan.org/g/thread/5?x=1#y"
+            )
+            == ["https://boards.4chan.org/g/thread/5"],
+        ),
+        (
             "archive fallback URL generation",
             archive_urls_for("https://boards.4chan.org/g/thread/123/slug")
             == ["https://desuarchive.org/g/thread/123", "https://archived.moe/g/thread/123"]
@@ -1085,6 +1177,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-pause", action="store_true", help="Don't wait for a key press before exiting")
     parser.add_argument("--no-update-check", action="store_true", help="Skip the PyPI update check at startup")
     parser.add_argument("--no-archive", action="store_true", help="Skip archive fallback when a thread 404s")
+    parser.add_argument("--quiet", action="store_true", help="Suppress routine progress; warnings, errors and summary counters still print")
     parser.add_argument("--stop-file", type=Path, help="Stop gracefully when this file exists")
     parser.add_argument("--self-test", action="store_true", help="Run internal self-tests and exit")
     return parser
@@ -1092,8 +1185,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None, working_directory: Optional[Path] = None) -> int:
     """Entry point. Returns a process exit code (GUI calls this in-process)."""
-    global CFG, stop_file
+    global CFG, stop_file, QUIET
     args = build_parser().parse_args(argv)
+    QUIET = bool(args.quiet)
 
     if args.self_test:
         return run_self_test()
@@ -1113,6 +1207,9 @@ def main(argv: Optional[List[str]] = None, working_directory: Optional[Path] = N
             stats_file=directory / CFG.stats_file.name,
             fail_log=directory / CFG.fail_log.name,
         )
+    if args.dry_run:
+        # A dry run modifies nothing - not even the lock file.
+        return _run_monitor(args)
     with instance_lock(CFG.list_file.parent) as acquired:
         if not acquired:
             cprint(
@@ -1154,7 +1251,7 @@ def _run_monitor(args: argparse.Namespace) -> int:
             return 1
         if not args.no_update_check:
             check_pypi_update(ver)
-    sanitize_list()
+    sanitize_list(dry_run=args.dry_run)
 
     if args.loops is not None:
         max_loops = args.loops
@@ -1204,9 +1301,16 @@ def _run_monitor(args: argparse.Namespace) -> int:
             wait_if_paused()
             if stop_event.is_set():
                 break
-            absorb_new_box()
+            if not args.dry_run:
+                absorb_new_box()
             queue_urls = read_urls(CFG.list_file)
             prio_urls = read_urls(CFG.priority_box)
+            if args.dry_run and queue_urls is not None:
+                drop_urls = read_urls(CFG.new_box) or []
+                if drop_urls:
+                    queue_urls, _added, _dupes = merge_url_lists(
+                        queue_urls, drop_urls
+                    )
             if queue_urls is None or prio_urls is None:
                 cprint("[WARN] Thread list is locked/unreadable, retrying in 10s", "yellow")
                 if args.dry_run or interruptible_sleep(10):

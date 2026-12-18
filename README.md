@@ -1,12 +1,16 @@
 # 4chan Thread Monitor
 
+[![CI](https://github.com/L1S24BSSE0071/4chan-Monitor-PythonVersion/actions/workflows/ci.yml/badge.svg)](https://github.com/L1S24BSSE0071/4chan-Monitor-PythonVersion/actions/workflows/ci.yml)
+![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+
 A robust, cross-platform Python monitor that keeps a list of 4chan threads downloaded using [gallery-dl](https://github.com/mikf/gallery-dl). It loops over your thread list, pulls down new media, drops dead threads automatically, backs off when rate-limited, and survives crashes and Ctrl+C without corrupting its files.
 
 This is a Python rewrite of an earlier Windows batch script (`4chan-threads-monitor.bat`), built for reliability and easier maintenance.
 
 ## Features
 
-- **Self-cleaning thread list**: strips BOMs, invisible/non-printable characters and blank lines, keeps only `http(s)://` URLs, and removes duplicates (case-insensitive) while preserving order
+- **Self-cleaning thread list**: strips BOMs, invisible/non-printable characters and blank lines, keeps only genuine `boards.4chan.org` / `boards.4channel.org` thread URLs (lookalike hosts, embedded credentials and other sites are rejected and reported), normalises them to a canonical form, and removes duplicates while preserving order
 - **Priority queue**: threads in `priority_4chan.txt` are processed first in every cycle
 - **Drop-box for new URLs**: paste links into `new_4chan.txt` at any time; they are merged into the main list on the next cycle (duplicates are reported and skipped), then the file is deleted
 - **Pause / resume**: create `pause_4chan.txt` to pause, delete it to resume, no need to stop the script
@@ -17,7 +21,8 @@ This is a Python rewrite of an earlier Windows batch script (`4chan-threads-moni
 - **Graceful Ctrl+C**: the first press kills the running `gallery-dl` process and saves stats; the second forces an immediate exit
 - **Hang protection**: any single `gallery-dl` run is killed after 10 minutes
 - **Persistent statistics**: lifetime counters survive between sessions
-- **Dry-run mode**, a built-in **self-test**, and a unit-test suite (`tests/`)
+- **Dry-run mode** that modifies nothing (it previews the queues plus the drop-box), a built-in **self-test**, and a unit-test suite (`tests/`)
+- **Hardened inputs**: corrupt settings/stats/queue files are validated and size-capped, the failure log rotates instead of growing forever, a full disk stops the run instead of retrying, and the GUI only lists/opens downloaded files inside the working folder (never executables)
 - **Single-instance lock**: two monitors (GUI and/or CLI) can't share one working folder and corrupt each other's queue/stats files
 - **GUI polish**: light/dark theme (remembered), status indicator, tooltips, keyboard shortcuts, multi-URL paste, downloaded-file totals with open-on-double-click, and settings that persist between runs
 
@@ -75,6 +80,7 @@ Downloads are saved wherever gallery-dl is configured to put them. By default th
 | `--no-pause`        | Don't wait for a key press before exiting                                          |
 | `--no-update-check` | Skip the PyPI update check at startup                                              |
 | `--no-archive`      | Skip third-party archive fallback when a 4chan thread returns 404                  |
+| `--quiet`           | Suppress routine progress; warnings, errors and summary counters still print       |
 | `--stop-file PATH`  | Stop gracefully when the specified file exists                                    |
 | `--self-test`       | Run the built-in sanity checks and exit                                            |
 | `--help`            | Show usage information                                                             |
@@ -91,7 +97,7 @@ python 4chan-Monitor.py --self-test
 
 > **Tip:** for unattended runs (services, scheduled tasks), pass `--loops` and `--no-pause` so the script doesn't wait for input at startup or exit. Invalid or negative `--loops` values are rejected (they never silently mean "run forever"), and the exit code is `0` on a clean finish, `1` on a fatal startup error, `2` when no cycle count could be read, and `130` when interrupted with Ctrl+C.
 >
-> **Note:** `--dry-run` doesn't download anything or modify `stats_4chan.txt`, but it still sanitizes `threads_4chan.txt` and merges `new_4chan.txt`.
+> **Note:** `--dry-run` modifies nothing at all: no downloads, no queue sanitizing or drop-box merge (drop-box URLs are only previewed), no stats, not even the lock file.
 
 ## Files
 
@@ -105,7 +111,7 @@ All files live in the directory you run the script from.
 | `pause_4chan.txt`    | Create this file to pause; delete it to resume                                           |
 | `stop_4chan.txt`     | Created by the GUI to request a graceful stop; removed when the GUI exits               |
 | `log_4chan.txt`      | Raw output of the most recent `gallery-dl` run (overwritten for each thread)             |
-| `failures_4chan.txt` | Append-only, timestamped record of removals, blocks and failures                         |
+| `failures_4chan.txt` | Timestamped record of removals, blocks and failures (rotates at 1 MiB, keeping the newest half) |
 | `stats_4chan.txt`    | Lifetime counters (`key=value` format, written atomically)                               |
 | `monitor_4chan.lock` | Single-instance lock for the working folder (released automatically on exit/crash)       |
 
@@ -116,7 +122,7 @@ Each cycle the monitor:
 1. Waits if `pause_4chan.txt` exists
 2. Merges any URLs from `new_4chan.txt` into the main list
 3. Reads the main and priority lists and picks pacing based on queue size
-4. Processes `priority_4chan.txt` first, then the main list, running `gallery-dl --sleep-request 2.0 <url>` for each thread
+4. Processes `priority_4chan.txt` first, then the main list, running `gallery-dl --sleep-request 2.0 -- <url>` for each thread
 5. Removes dead threads from the queue files, saves stats, prints a cycle summary
 6. Rests before starting the next cycle
 
@@ -213,10 +219,10 @@ Check `failures_4chan.txt` for the reason, and `log_4chan.txt` for the last gall
 ```bash
 python 4chan-Monitor.py --self-test          # built-in sanity checks
 python -m unittest discover -s tests -v      # unit tests (no network, gallery-dl mocked)
-ruff check 4chan-Monitor.py 4chan-Monitor-GUI.pyw tests/test_monitor.py
+ruff check .
 ```
 
-See `POLISH_NOTES.md` for the latest fix/polish changelog.
+CI (`.github/workflows/ci.yml`) runs Ruff, compile checks, the self-test and the unit tests on Windows and Ubuntu with Python 3.9 (the documented minimum) and 3.12. See `POLISH_NOTES.md` for the latest fix/polish changelog.
 
 ## Responsible use
 

@@ -418,3 +418,233 @@ class GuiHardeningTest(unittest.TestCase):
         writer = gui.QueueWriter(queue_module.Queue())
         writer.write("x" * 300_000)
         self.assertLessEqual(len(writer.pending), 100_000)
+
+
+class ThreadStatusTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.old_cfg = monitor.CFG
+        monitor.CFG = replace(
+            monitor.CFG,
+            list_file=self.dir / "threads_4chan.txt",
+            log_file=self.dir / "log_4chan.txt",
+            new_box=self.dir / "new_4chan.txt",
+            priority_box=self.dir / "priority_4chan.txt",
+            pause_file=self.dir / "pause_4chan.txt",
+            stats_file=self.dir / "stats_4chan.txt",
+            fail_log=self.dir / "failures_4chan.txt",
+            status_file=self.dir / "thread_status_4chan.json",
+            auto_remove_dead=False,
+            jitter_seconds=0.0,
+            limit_rate="",
+        )
+        monitor.stop_event.clear()
+
+    def tearDown(self):
+        monitor.CFG = self.old_cfg
+        monitor.stop_event.clear()
+        self.tmp.cleanup()
+
+    def test_status_roundtrip_and_corrupt_file(self):
+        status = {}
+        monitor.record_thread_result(
+            status, "https://boards.4chan.org/g/thread/1", "ok", new_files=4
+        )
+        monitor.record_thread_result(
+            status, "https://boards.4chan.org/g/thread/2", "dead", error="404"
+        )
+        self.assertTrue(monitor.save_thread_status(status))
+        loaded = monitor.load_thread_status()
+        self.assertEqual(loaded["g/1"]["total_files"], 4)
+        self.assertTrue(monitor.is_terminal(loaded, "https://boards.4chan.org/g/thread/2"))
+        self.assertEqual(monitor.status_suffix(loaded["g/2"]), "dead")
+        monitor.CFG.status_file.write_text("{corrupt", encoding="utf-8")
+        self.assertEqual(monitor.load_thread_status(), {})
+        monitor.CFG.status_file.write_text(
+            '{"g/1": {"url": "https://evil.example/g/thread/1", "state": "dead"},'
+            ' "g/2": {"url": "https://boards.4chan.org/g/thread/2", "state": "bogus"}}',
+            encoding="utf-8",
+        )
+        self.assertEqual(monitor.load_thread_status(), {})
+
+    def test_prune_dead_threads(self):
+        monitor.CFG.list_file.write_text(
+            "https://boards.4chan.org/g/thread/1\n"
+            "https://boards.4chan.org/g/thread/2\n"
+        )
+        status = {}
+        monitor.record_thread_result(
+            status, "https://boards.4chan.org/g/thread/1", "archived"
+        )
+        monitor.record_thread_result(
+            status, "https://boards.4chan.org/g/thread/2", "ok", new_files=1
+        )
+        monitor.save_thread_status(status)
+        self.assertEqual(monitor.prune_dead_threads(self.dir), 1)
+        self.assertEqual(
+            monitor.read_urls(monitor.CFG.list_file),
+            ["https://boards.4chan.org/g/thread/2"],
+        )
+        self.assertNotIn("g/1", monitor.load_thread_status())
+
+    def _run_main_with_fake_gallery(self, results_by_url, extra_args):
+        calls = []
+
+        def fake_run(url):
+            calls.append(url)
+            return results_by_url[url]
+
+        with mock.patch.object(monitor, "check_gallery_dl", return_value="1.0"), \
+                mock.patch.object(monitor, "run_gallery_dl", side_effect=fake_run), \
+                mock.patch.object(monitor, "interruptible_sleep", return_value=False), \
+                mock.patch.object(monitor, "log_failure"):
+            code = monitor.main(
+                ["--loops", "2", "--no-clear", "--no-pause",
+                 "--no-update-check", "--quiet"] + extra_args,
+                working_directory=self.dir,
+            )
+        return code, calls
+
+    def test_dead_thread_marked_kept_and_skipped_next_cycle(self):
+        dead_url = "https://boards.4chan.org/g/thread/1"
+        ok_url = "https://boards.4chan.org/g/thread/2"
+        monitor.CFG.list_file.write_text(dead_url + "\n" + ok_url + "\n")
+        results = {
+            dead_url: monitor.RunResult(4, err="[4chan][error] HttpError: '404 Not Found'"),
+            ok_url: monitor.RunResult(0, out="./gallery-dl/a.jpg\n# ./gallery-dl/b.jpg\n"),
+        }
+        code, calls = self._run_main_with_fake_gallery(results, ["--no-archive"])
+        self.assertEqual(code, 0)
+        # Dead thread checked once, then skipped in cycle 2; kept in queue.
+        self.assertEqual(calls.count(dead_url), 1)
+        self.assertEqual(calls.count(ok_url), 2)
+        self.assertIn(dead_url, monitor.read_urls(monitor.CFG.list_file))
+        status = monitor.load_thread_status()
+        self.assertEqual(status["g/1"]["state"], "dead")
+        self.assertEqual(status["g/2"]["state"], "ok")
+        self.assertEqual(status["g/2"]["last_new"], 1)
+        self.assertEqual(status["g/2"]["total_files"], 2)
+
+    def test_auto_remove_dead_deletes_from_queue(self):
+        dead_url = "https://boards.4chan.org/g/thread/1"
+        monitor.CFG.list_file.write_text(dead_url + "\n")
+        results = {
+            dead_url: monitor.RunResult(4, err="[4chan][error] HttpError: '404 Not Found'"),
+        }
+        code, _calls = self._run_main_with_fake_gallery(
+            results, ["--no-archive", "--auto-remove-dead"]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(monitor.read_urls(monitor.CFG.list_file), [])
+
+    def test_dry_run_with_status_and_dropbox_modifies_nothing(self):
+        monitor.CFG.list_file.write_text("https://boards.4chan.org/g/thread/1\n")
+        monitor.CFG.new_box.write_text("https://boards.4chan.org/g/thread/2\n")
+        status = {}
+        monitor.record_thread_result(
+            status, "https://boards.4chan.org/g/thread/1", "dead"
+        )
+        monitor.save_thread_status(status)
+        before = {p.name: p.read_bytes() for p in self.dir.iterdir()}
+        code = monitor.main(
+            ["--dry-run", "--loops", "1", "--no-clear", "--no-pause"],
+            working_directory=self.dir,
+        )
+        after = {p.name: p.read_bytes() for p in self.dir.iterdir()}
+        self.assertEqual(code, 0)
+        self.assertEqual(before, after)
+
+    def test_import_export_roundtrip_and_standalone_actions(self):
+        monitor.CFG.list_file.write_text("https://boards.4chan.org/g/thread/1\n")
+        monitor.CFG.priority_box.write_text("https://boards.4chan.org/a/thread/2\n")
+        export_path = self.dir / "queue.json"
+        code = monitor.main(
+            ["--export-queue", str(export_path), "--quiet"],
+            working_directory=self.dir,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            monitor.import_queue_file(export_path),
+            ["https://boards.4chan.org/a/thread/2",
+             "https://boards.4chan.org/g/thread/1"],
+        )
+        txt_path = self.dir / "queue.txt"
+        monitor.export_queue_file(
+            txt_path,
+            ["https://boards.4chan.org/g/thread/1"],
+            ["https://boards.4chan.org/a/thread/2"],
+        )
+        self.assertEqual(len(monitor.import_queue_file(txt_path)), 2)
+        # Import into a fresh folder merges and dedupes.
+        monitor.CFG.list_file.write_text("https://boards.4chan.org/g/thread/1\n")
+        code = monitor.main(
+            ["--import-queue", str(export_path), "--quiet"],
+            working_directory=self.dir,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(monitor.read_urls(monitor.CFG.list_file)), 1)
+        # --status and --prune-dead exit cleanly.
+        self.assertEqual(
+            monitor.main(["--status"], working_directory=self.dir), 0
+        )
+        self.assertEqual(
+            monitor.main(["--prune-dead", "--quiet"], working_directory=self.dir), 0
+        )
+
+    def test_limit_rate_jitter_and_command(self):
+        self.assertTrue(monitor.validate_limit_rate("500k"))
+        self.assertTrue(monitor.validate_limit_rate("2.5M"))
+        for bad in ("", "-5", "500x", "1;rm -rf", "800k-2M"):
+            self.assertFalse(monitor.validate_limit_rate(bad), bad)
+        monitor.CFG = replace(monitor.CFG, limit_rate="500k", jitter_seconds=5.0)
+        cmd = monitor.gallery_dl_command("https://boards.4chan.org/g/thread/1")
+        self.assertIn("--limit-rate", cmd)
+        self.assertEqual(cmd[-2:], ["--", "https://boards.4chan.org/g/thread/1"])
+        with mock.patch.object(monitor.random, "uniform", return_value=2.5):
+            self.assertEqual(monitor.jittered(10), 12.5)
+        monitor.CFG = replace(monitor.CFG, jitter_seconds=0.0)
+        self.assertEqual(monitor.jittered(10), 10)
+
+    def test_count_downloaded_files_and_summary(self):
+        self.assertEqual(
+            monitor.count_downloaded_files("./a.jpg\n# ./b.jpg\n[info] x\n\n./c.webm"),
+            (2, 1),
+        )
+        status = {}
+        monitor.record_thread_result(
+            status, "https://boards.4chan.org/g/thread/1", "dead"
+        )
+        summary = monitor.build_session_summary(
+            dict(monitor.DEFAULT_STATS, TOTAL_SUCCESS=3),
+            ["https://boards.4chan.org/g/thread/1"], [], status,
+        )
+        self.assertIn("1 marked dead", summary)
+        self.assertIn("OK: 3", summary)
+
+
+class GuiSettingsV12Test(unittest.TestCase):
+    def test_new_settings_keys_and_backward_compatibility(self):
+        old = gui._valid_settings({"theme": "dark", "cycles": "2"})
+        self.assertEqual(old, {"theme": "dark", "cycles": "2"})
+        clean = gui._valid_settings({
+            "auto_remove_dead": True,
+            "notify_sound": "yes",
+            "jitter_seconds": 15,
+            "retries": 99,
+            "limit_rate": "500k",
+        })
+        self.assertEqual(
+            clean,
+            {"auto_remove_dead": True, "jitter_seconds": 15,
+             "limit_rate": "500k"},
+        )
+
+    def test_queue_writer_large_chunk(self):
+        import queue as queue_module
+
+        events = queue_module.Queue()
+        writer = gui.QueueWriter(events)
+        writer.write("".join(f"[OK] thread {i}\n" for i in range(5000)))
+        self.assertEqual(events.qsize(), 5000)
+        self.assertEqual(writer.pending, "")

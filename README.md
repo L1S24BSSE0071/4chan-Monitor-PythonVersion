@@ -4,7 +4,7 @@
 ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-A robust, cross-platform Python monitor that keeps a list of 4chan threads downloaded using [gallery-dl](https://github.com/mikf/gallery-dl). It loops over your thread list, pulls down new media, drops dead threads automatically, backs off when rate-limited, and survives crashes and Ctrl+C without corrupting its files.
+A robust, cross-platform Python monitor that keeps a list of 4chan threads downloaded using [gallery-dl](https://github.com/mikf/gallery-dl). It loops over your thread list, pulls down new media, marks dead threads and stops retrying them, backs off when rate-limited, and survives crashes and Ctrl+C without corrupting its files.
 
 This is a Python rewrite of an earlier Windows batch script (`4chan-threads-monitor.bat`), built for reliability and easier maintenance.
 
@@ -14,7 +14,7 @@ This is a Python rewrite of an earlier Windows batch script (`4chan-threads-moni
 - **Priority queue**: threads in `priority_4chan.txt` are processed first in every cycle
 - **Drop-box for new URLs**: paste links into `new_4chan.txt` at any time; they are merged into the main list on the next cycle (duplicates are reported and skipped), then the file is deleted
 - **Pause / resume**: create `pause_4chan.txt` to pause, delete it to resume, no need to stop the script
-- **Smart error handling**: dead threads (404, expired, archived) and unsupported URLs are removed automatically, rate limits trigger a cool-down, and transient failures are retried
+- **Dead-thread handling**: dead/archived/unsupported threads are marked in `thread_status_4chan.json`, kept in the queue (shown as `[dead]` in the GUI) and skipped in later cycles instead of being retried forever. Delete them when you choose with **Prune dead** / `--prune-dead`, or opt into automatic removal (`--auto-remove-dead` / GUI checkbox). Rate limits trigger a cool-down and transient failures are retried
 - **Automatic archive fallback**: when a 4chan thread returns 404, the monitor automatically checks matching third-party 4chan archives (`desuarchive.org`, `arch.b4k.co`, `4plebs.org`, `warosu.org`, `archive.palanq.win`, `thebarchive.com`, `archiveofsins.com`, and `archived.moe`) to recover any remaining posts/media before removing the thread from the active queue
 - **Adaptive pacing**: sleeps shorter when the queue is large and longer when it is small
 - **Atomic file writes**: list and stats files are written via temp file + `os.replace`, so a crash mid-write can't corrupt them
@@ -24,7 +24,10 @@ This is a Python rewrite of an earlier Windows batch script (`4chan-threads-moni
 - **Dry-run mode** that modifies nothing (it previews the queues plus the drop-box), a built-in **self-test**, and a unit-test suite (`tests/`)
 - **Hardened inputs**: corrupt settings/stats/queue files are validated and size-capped, the failure log rotates instead of growing forever, a full disk stops the run instead of retrying, and the GUI only lists/opens downloaded files inside the working folder (never executables)
 - **Single-instance lock**: two monitors (GUI and/or CLI) can't share one working folder and corrupt each other's queue/stats files
-- **GUI polish**: light/dark theme (remembered), status indicator, tooltips, keyboard shortcuts, multi-URL paste, downloaded-file totals with open-on-double-click, and settings that persist between runs
+- **Per-thread status**: last checked, new/total file counts and state per thread, persisted across restarts; GUI queue shows `[dead]` / `[ok, 3 new 14:02]` suffixes, CLI `--status` prints the table
+- **Queue import/export** (`.txt`/`.json`) in the GUI and via `--import-queue`/`--export-queue`, queue + downloaded-file filter boxes, open-thread-in-browser, session-summary export
+- **Pacing controls**: jitter (random extra delay between threads/cycles), retries, and a download speed cap passed to `gallery-dl --limit-rate` (e.g. `500k`, `2.5M`), in the GUI options and CLI flags
+- **GUI polish**: light/dark theme (remembered), status indicator, tooltips, keyboard shortcuts (F1 for help), multi-URL paste, downloaded-file totals with open-on-double-click, optional completion sound, and settings that persist between runs
 
 ## Requirements
 
@@ -81,6 +84,16 @@ Downloads are saved wherever gallery-dl is configured to put them. By default th
 | `--no-update-check` | Skip the PyPI update check at startup                                              |
 | `--no-archive`      | Skip third-party archive fallback when a 4chan thread returns 404                  |
 | `--quiet`           | Suppress routine progress; warnings, errors and summary counters still print       |
+| `--auto-remove-dead`| Delete dead/archived/unsupported threads (default: mark, keep, skip)                |
+| `--jitter SECONDS`  | Add a random 0..SECONDS delay to pauses between threads/cycles (0-300)              |
+| `--limit-rate RATE` | Cap download speed via `gallery-dl --limit-rate` (e.g. `500k`, `2.5M`)             |
+| `--retries N`       | Retries per thread on transient errors (0-10, default 3)                            |
+| `--notify`          | Play a completion sound when the session ends                                       |
+| `--summary-file PATH`| Write a session summary (stats + per-thread status) to PATH at exit                |
+| `--status`          | Print the per-thread status table and exit (modifies nothing)                       |
+| `--prune-dead`      | Remove marked dead/archived/unsupported threads from the queues and exit            |
+| `--export-queue PATH`| Export both queues to PATH (`.json` or `.txt`) and exit                            |
+| `--import-queue PATH`| Import URLs from a `.json`/`.txt` queue file into the normal queue and exit        |
 | `--stop-file PATH`  | Stop gracefully when the specified file exists                                    |
 | `--self-test`       | Run the built-in sanity checks and exit                                            |
 | `--help`            | Show usage information                                                             |
@@ -105,8 +118,8 @@ All files live in the directory you run the script from.
 
 | File                 | Purpose                                                                                  |
 | -------------------- | ---------------------------------------------------------------------------------------- |
-| `threads_4chan.txt`  | Main queue, one URL per line. Cleaned on startup and updated as dead threads are removed |
-| `priority_4chan.txt` | High-priority threads, processed first each cycle. Dead threads are removed automatically |
+| `threads_4chan.txt`  | Main queue, one URL per line. Cleaned on startup; dead threads stay listed, marked, until pruned |
+| `priority_4chan.txt` | High-priority threads, processed first each cycle. Dead threads are marked and skipped until pruned |
 | `new_4chan.txt`      | Drop new URLs here. They are merged into the main list and the file is deleted           |
 | `pause_4chan.txt`    | Create this file to pause; delete it to resume                                           |
 | `stop_4chan.txt`     | Created by the GUI to request a graceful stop; removed when the GUI exits               |
@@ -114,6 +127,7 @@ All files live in the directory you run the script from.
 | `failures_4chan.txt` | Timestamped record of removals, blocks and failures (rotates at 1 MiB, keeping the newest half) |
 | `stats_4chan.txt`    | Lifetime counters (`key=value` format, written atomically)                               |
 | `monitor_4chan.lock` | Single-instance lock for the working folder (released automatically on exit/crash)       |
+| `thread_status_4chan.json` | Per-thread state (waiting/ok/dead/archived/unsupported/blocked/error), last checked, new/total file counts |
 
 ## How it works
 
@@ -123,7 +137,7 @@ Each cycle the monitor:
 2. Merges any URLs from `new_4chan.txt` into the main list
 3. Reads the main and priority lists and picks pacing based on queue size
 4. Processes `priority_4chan.txt` first, then the main list, running `gallery-dl --sleep-request 2.0 -- <url>` for each thread
-5. Removes dead threads from the queue files, saves stats, prints a cycle summary
+5. Marks dead threads (removing them only with `--auto-remove-dead`), saves stats + per-thread status, prints a cycle summary
 6. Rests before starting the next cycle
 
 ### Result handling
@@ -132,13 +146,13 @@ Each cycle the monitor:
 | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | Exit code 0                                                                | Counted as success                                                                                         |
 | Deleted individual image (`404`/`410` warning) in an otherwise live thread | Counted as success (partial download)                                                                      |
-| Output contains `Unsupported URL`                                          | Removed from list                                                                                          |
-| Output contains thread `404`/`410` `HttpError` or `NotFoundError`          | Tries matching 4chan archive mirror(s) once (unless `--no-archive`), then removes thread from active queue |
+| Output contains `Unsupported URL`                                          | Marked unsupported and skipped (removed only with `--auto-remove-dead`)                                    |
+| Output contains thread `404`/`410` `HttpError` or `NotFoundError`          | Tries matching 4chan archive mirror(s) once (unless `--no-archive`), then marks the thread archived/dead and skips it in later cycles |
 | Output contains `429`/`403` `HttpError` or `ChallengeError`                | Logged as blocked, pauses 5 minutes, thread stays in the queue                                             |
 | Any other failure                                                          | Retried up to 3 times (10 s apart), then logged and kept for the next cycle                                |
 | `gallery-dl` runs longer than 10 minutes                                   | Killed and treated as a failure                                                                            |
 
-Removals are logged in `failures_4chan.txt` and automatically cleaned from `threads_4chan.txt` and `priority_4chan.txt`.
+Dead/archived/unsupported threads are logged in `failures_4chan.txt`, marked in `thread_status_4chan.json`, and skipped in later cycles. They are only deleted from the queue files by `--prune-dead`, the GUI **Prune dead** button, or `--auto-remove-dead`.
 
 ### Adaptive pacing
 
@@ -165,7 +179,11 @@ Settings are defined in the frozen `Config` dataclass near the top of the script
 | `blocked_sleep`        | `300`   | Cool-down after a rate limit or Cloudflare block (s)         |
 | `gallery_timeout`      | `600`   | Maximum runtime for one `gallery-dl` call (s)                |
 | `sleep_request`        | `"2.0"` | Seconds passed to `gallery-dl --sleep-request`               |
-| `use_archive_fallback` | `True`  | Check third-party archives once before removing a 404 thread |
+| `use_archive_fallback` | `True`  | Check third-party archives once before marking a 404 thread dead |
+| `auto_remove_dead`     | `False` | Delete dead threads instead of marking + skipping them       |
+| `jitter_seconds`       | `0`     | Random extra delay added to thread/cycle pauses              |
+| `limit_rate`           | `""`    | Download speed cap for `gallery-dl --limit-rate`             |
+| `notify`               | `False` | Completion sound at session end                              |
 
 File names are configured in the same place.
 
@@ -178,7 +196,7 @@ File names are configured in the same place.
 | Create `pause_4chan.txt` | Pause after the current thread                                           |
 | Delete `pause_4chan.txt` | Resume                                                                   |
 
-GUI shortcuts: `Ctrl+Enter` start, `Ctrl+P` pause/resume, `Ctrl+.` stop, `F5` refresh queues, `Ctrl+L` jump to the URL box, `Enter` in the URL box adds to the normal queue, `Delete` removes selected threads, `Ctrl+C` copies selected URLs.
+GUI shortcuts: `Ctrl+Enter` start, `Ctrl+P` pause/resume, `Ctrl+.` stop, `F5` refresh queues, `Ctrl+L` jump to the URL box, `Enter` in the URL box adds to the normal queue, `Delete` removes selected threads, `Ctrl+C` copies selected URLs, `Ctrl+O`/double-click opens the selected thread in your browser, `Ctrl+I` import, `Ctrl+E` export, `F1` help.
 
 ## Statistics
 
@@ -211,8 +229,8 @@ A GUI or CLI monitor is already running against that working folder. Stop it fir
 **The script says the list is missing**
 Create `threads_4chan.txt` in the folder you're running from, or drop URLs into `new_4chan.txt`.
 
-**A thread was removed but should still be alive**
-Check `failures_4chan.txt` for the reason, and `log_4chan.txt` for the last gallery-dl output.
+**A thread is marked dead but should still be alive**
+Check `failures_4chan.txt` for the reason, and `log_4chan.txt` for the last gallery-dl output. To make the monitor check it again, delete its entry from `thread_status_4chan.json` (or the whole file) while the monitor is stopped.
 
 ## Development
 

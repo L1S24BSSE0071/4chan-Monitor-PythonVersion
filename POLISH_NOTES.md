@@ -1,3 +1,97 @@
+# Polish notes - v1.2.0 (2026-12-18)
+
+Feature + optimization pass. Stdlib only, as before; old settings
+files load unchanged (new keys are optional).
+
+## New features
+- **Dead threads are marked, kept, and skipped** instead of being
+  silently deleted and (previously) re-checked until removal. State
+  lives in `thread_status_4chan.json`; delete marked threads with
+  `--prune-dead` / GUI **Prune dead**, or opt back into automatic
+  deletion with `--auto-remove-dead` / the GUI checkbox.
+- **Per-thread status**: state (waiting/ok/dead/archived/unsupported/
+  blocked/error), last checked, last-new and total file counts,
+  persisted across restarts. GUI queues show `[dead]` /
+  `[ok, 3 new 14:02]` suffixes and a dead count; CLI `--status`
+  prints the table; cycle/session summaries count dead-skipped.
+- **Queue import/export** (`.txt`/`.json`) in the GUI (Ctrl+I/Ctrl+E)
+  and CLI (`--import-queue`/`--export-queue`), with the usual strict
+  URL validation and duplicate reporting.
+- **Filter boxes** for both queues and the downloaded-files list;
+  **Open in browser** for the selected thread (button, Ctrl+O,
+  double-click); **Open folder** for downloads; **Export summary**
+  (GUI button and CLI `--summary-file`).
+- **Pacing controls**: jitter (random 0..N s extra delay between
+  threads/cycles/retries), retries (0-10), and a download speed cap
+  passed through to `gallery-dl --limit-rate` (flag verified against
+  the gallery-dl man page; values like `500k`/`2.5M` validated).
+  GUI options persist; CLI: `--jitter`, `--retries`, `--limit-rate`.
+- **Completion sound** toggle (default off, failure-safe): GUI
+  checkbox + `--notify`. **Help dialog** (F1 / Help button) listing
+  shortcuts and the dead-thread behaviour.
+- Skipped: board/filename folder organization (gallery-dl config
+  already owns output layout; overriding it here would fight user
+  configs) and Windows toast notifications (sound + status line cover
+  it without PowerShell fragility).
+
+## Dry-run verification
+- End-to-end with a synthetic queue/priority/drop-box/status/stats/
+  settings folder and a fake `gallery-dl` on PATH: SHA-256 tree hash
+  identical before/after, fake gallery-dl never invoked, dead thread
+  previewed as skipped, drop-box URLs previewed, `--limit-rate`
+  shown in the previewed command. Locked in by unit tests (dry-run
+  with status + drop-box modifies nothing; dead marks never persist
+  from a dry run).
+
+## Optimization (synthetic load, before -> after)
+- GUI re-recording 2,000 already-listed files: 1308 ms -> 106 ms
+  (path->row dict instead of scanning every row per file; cached
+  resolved parent/base instead of realpath per file).
+- GUI recording 2,000 new files: 426 ms -> 209 ms (same caching,
+  placeholder flag instead of `get_children()` checks, no forced
+  scroll per file).
+- GUI queue refresh with unchanged files: 4.8 ms -> ~0 ms (mtime/size
+  signature cache; the 1.5 s auto-refresh no longer re-reads and
+  re-renders 1,000-URL queues when nothing changed).
+- Queue list replacement (1,000 rows): 3.2 ms -> 2.0 ms (single
+  multi-item insert).
+- GUI stdout bridge, 20k lines in one chunk: 10.7 ms -> 6.1 ms
+  (split once instead of repeated slicing).
+- Status file writes are batched (every 25 threads + cycle end)
+  instead of an atomic rewrite per thread.
+- Queue sanitize reads each file once (was twice); result
+  classification searches stdout/stderr in place instead of joining
+  multi-MiB copies (measured roughly neutral, ~26-28 ms on a
+  3.3 MiB log; kept for the memory saving).
+
+## Fixes along the way
+- Dry-run sanitize warning said invalid lines "will be removed";
+  now "would be removed" in dry-run.
+- Invalid cycle-count dialog showed a literal `{MAX_CYCLES}`.
+- Options card wraps retries/speed onto a third row below 820 px
+  instead of overflowing small windows.
+
+## Verification (Linux VM, Windows target)
+- `py_compile` clean; Ruff 0.17.8 clean; `--self-test` 28/28.
+- Unit tests: 40 pass (30 previous + 10 new: status roundtrip/
+  corruption, prune, dead-marked-kept-and-skipped across two cycles,
+  auto-remove, dry-run purity with status, import/export + standalone
+  actions, limit-rate/jitter/command, file counting/summary, GUI
+  settings v1.2 + backward compatibility, writer large chunk).
+- GUI smoke under Xvfb at 1100x820 and 720x520, light + dark:
+  status suffixes/dead count, queue filter, copy bare URL, open in
+  browser, new options persistence, download filter, help, prune,
+  export queue/summary all behave; options card fits both widths.
+- CI file unchanged (still valid; no new steps needed).
+
+## Still to verify on Windows (Zohaib)
+- Previous list, plus: completion sound, open-in-browser/folder,
+  first CI run after uploading `.github/workflows/ci.yml`, and that
+  threads marked dead in `thread_status_4chan.json` look right in
+  the GUI against his real queues.
+
+---
+
 # Polish notes - v1.1.1 (2026-12-18)
 
 Second, deeper audit pass after v1.1.0 shipped. Stdlib only, as before.

@@ -229,6 +229,7 @@ new_4chan.txt
 pause_4chan.txt
 stop_4chan.txt
 monitor_4chan.lock
+thread_status_4chan.json
 4chan-Monitor-GUI.error.log
 gallery-dl/
 *.part

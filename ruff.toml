@@ -1,0 +1,16 @@
+# Lint configuration. The app targets Python 3.9+ and uses only the
+# standard library; gallery-dl is the single external tool.
+target-version = "py39"
+line-length = 100
+
+[lint]
+select = ["E", "F", "I", "BLE", "SIM", "PIE", "PLW1510"]
+ignore = [
+    # Long URLs / regexes / help strings are clearer unwrapped.
+    "E501",
+]
+
+[lint.per-file-ignores]
+# Blind-except is deliberate at the GUI/worker boundaries and is
+# commented at each site; keep BLE001 for the engine file only.
+"4chan-Monitor-GUI.pyw" = ["BLE001"]

@@ -227,3 +227,7 @@ threads_4chan.txt
 priority_4chan.txt
 new_4chan.txt
 pause_4chan.txt
+stop_4chan.txt
+monitor_4chan.lock
+4chan-Monitor-GUI.error.log
+gallery-dl/

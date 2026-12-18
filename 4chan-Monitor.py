@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
+"""Monitor 4chan threads and download new media with gallery-dl.
+
+The GUI (4chan-Monitor-GUI.pyw) imports this module in-process, so the
+public helpers here double as the shared engine for both front ends.
+"""
+
+from __future__ import annotations
 
 import argparse
 import contextlib
-from dataclasses import dataclass, replace
+import json
 import locale
 import os
 import re
@@ -13,11 +20,14 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set
 
-VERSION = "V 1.0"
+VERSION = "1.1.0"
 
 
 @dataclass(frozen=True)
@@ -104,7 +114,7 @@ def _enable_ansi() -> bool:
             if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
                 return False
             return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
-        except Exception:
+        except (OSError, AttributeError, ValueError):
             return False
     return True
 
@@ -118,8 +128,9 @@ def cprint(msg: str = "", color: str = "white") -> None:
     stream = sys.stdout
     if stream is None:
         return
-    stream.write(msg + "\n")
-    stream.flush()
+    with contextlib.suppress(BrokenPipeError, OSError, ValueError):
+        stream.write(msg + "\n")
+        stream.flush()
 
 
 def press_any_key_to_exit() -> None:
@@ -140,13 +151,48 @@ download_output_callback: Optional[Callable[[str, str], None]] = None
 
 
 def report_progress(message: str, active: bool) -> None:
+    # A broken UI callback must never kill a download in progress.
     if progress_callback is not None:
-        progress_callback(message, active)
+        with contextlib.suppress(Exception):
+            progress_callback(message, active)
 
 
 def report_download_output(line: str, stream: str) -> None:
     if download_output_callback is not None:
-        download_output_callback(line, stream)
+        with contextlib.suppress(Exception):
+            download_output_callback(line, stream)
+
+
+def format_file_size(size: int) -> str:
+    """Human-readable byte size, e.g. ``1536`` -> ``1.5 KiB``."""
+    value = float(max(0, size))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{int(value)} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} TiB"
+
+
+def merge_url_lists(existing: List[str], incoming: List[str]):
+    """Merge ``incoming`` into ``existing`` preserving order.
+
+    Returns ``(merged, added, duplicates)`` where ``added``/``duplicates``
+    are the incoming URLs that were new / already known (thread identity
+    is board + thread id, so slug/fragment variants count as duplicates).
+    """
+    known = {dedupe_key(u) for u in existing}
+    merged = list(existing)
+    added: List[str] = []
+    duplicates: List[str] = []
+    for url in incoming:
+        key = dedupe_key(url)
+        if key in known:
+            duplicates.append(url)
+        else:
+            known.add(key)
+            merged.append(url)
+            added.append(url)
+    return merged, added, duplicates
 
 
 def stop_requested() -> bool:
@@ -247,10 +293,14 @@ def archive_urls_for(url: str) -> List[str]:
 
 
 def _extract_url(line: str) -> Optional[str]:
-    tokens = NOT_PRINTABLE_RE.sub("", WS_RE.sub(" ", line)).split("#", 1)[0].replace('"', " ").replace("'", " ").split()
+    cleaned = NOT_PRINTABLE_RE.sub("", WS_RE.sub(" ", line)).split("#", 1)[0]
+    for char in ('"', "'", "<", ">", "`"):
+        cleaned = cleaned.replace(char, " ")
+    tokens = cleaned.split()
     if not tokens:
         return None
-    u = tokens[0]
+    # Strip sentence punctuation pasted around a link, e.g. "(https://.../123)."
+    u = tokens[0].lstrip("([{").rstrip(").,;:!?]}")
     m_url = URL_RE.match(u)
     if not m_url:
         return None
@@ -291,14 +341,18 @@ def read_urls(path: Path) -> Optional[List[str]]:
 
 
 def check_gallery_dl() -> str:
+    """Return the gallery-dl version string or raise RuntimeError."""
     cprint("[STARTUP] Checking gallery-dl...", "white")
     if not shutil.which("gallery-dl"):
-        cprint("[FATAL] gallery-dl not found in PATH. Install with: pip install gallery-dl", "red")
-        sys.exit(1)
+        raise RuntimeError(
+            "gallery-dl not found in PATH. Install it with: pip install gallery-dl "
+            "(then check `gallery-dl --version` works in a new terminal)"
+        )
     try:
         r = subprocess.run(
             ["gallery-dl", "--version"],
             capture_output=True,
+            check=False,
             text=True,
             timeout=10,
             stdin=subprocess.DEVNULL,
@@ -310,9 +364,10 @@ def check_gallery_dl() -> str:
         ver = ver.splitlines()[0].strip()
         cprint(f"[STARTUP] Found: {ver}", "green")
         return ver
-    except Exception as e:
-        cprint(f"[FATAL] gallery-dl check failed: {e}", "red")
-        sys.exit(1)
+    except RuntimeError:
+        raise
+    except Exception as e:  # subprocess/OS errors at a system boundary
+        raise RuntimeError(f"gallery-dl check failed: {e}") from e
 
 
 def _version_tuple(v: str) -> tuple:
@@ -323,16 +378,17 @@ def _version_tuple(v: str) -> tuple:
 def check_pypi_update(ver_raw: str) -> None:
     ver = re.sub(r"^gallery-dl\s*", "", ver_raw.strip(), flags=re.I)
     try:
-        import json
-        import urllib.request
-        req = urllib.request.Request("https://pypi.org/pypi/gallery-dl/json", headers={"User-Agent": "4chan-monitor/1.1"})
+        req = urllib.request.Request(
+            "https://pypi.org/pypi/gallery-dl/json",
+            headers={"User-Agent": f"4chan-monitor/{VERSION}"},
+        )
         with urllib.request.urlopen(req, timeout=5) as resp:
             latest = json.loads(resp.read().decode())["info"]["version"]
         if _version_tuple(latest) > _version_tuple(ver):
             cprint(f"[UPDATE] gallery-dl {latest} available (you have {ver}) -> pip install -U gallery-dl", "yellow")
         else:
             cprint(f"[STARTUP] gallery-dl is up to date ({ver})", "green")
-    except Exception:
+    except (OSError, ValueError, KeyError, TypeError):
         cprint("[STARTUP] Update check skipped (offline)", "gray")
     print()
 
@@ -374,10 +430,10 @@ COUNTER_MAP = {
 }
 
 
-def load_stats() -> Dict[str, int]:
+def load_stats_from(path: Path) -> Dict[str, int]:
     stats = DEFAULT_STATS.copy()
     try:
-        lines = _decode_bytes(CFG.stats_file.read_bytes()).splitlines()
+        lines = _decode_bytes(path.read_bytes()).splitlines()
     except OSError:
         return stats
     for line in lines:
@@ -387,6 +443,10 @@ def load_stats() -> Dict[str, int]:
             with contextlib.suppress(ValueError):
                 stats[k] = max(0, int(v.strip()))
     return stats
+
+
+def load_stats() -> Dict[str, int]:
+    return load_stats_from(CFG.stats_file)
 
 
 def save_stats(stats: Dict[str, int]) -> None:
@@ -403,23 +463,17 @@ def absorb_new_box() -> int:
     existing = read_urls(CFG.list_file)
     if existing is None:
         return 0
-    known = {dedupe_key(u) for u in existing}
-    added: List[str] = []
-    events: List[tuple] = []
-    dupes = 0
-    for line in _decode_bytes(raw).splitlines():
-        url = _extract_url(line)
-        if not url:
-            continue
-        key = dedupe_key(url)
-        if key in known:
-            events.append((f"  [DUPLICATE] {url}", "yellow"))
-            dupes += 1
-        else:
-            known.add(key)
-            added.append(url)
-            events.append((f"  [ADDED] {url}", "green"))
-    if added and not safe_write(CFG.list_file, "\n".join(existing + added) + "\n"):
+    incoming = [
+        url
+        for url in (_extract_url(line) for line in _decode_bytes(raw).splitlines())
+        if url
+    ]
+    merged, added, duplicates = merge_url_lists(existing, incoming)
+    dupes = len(duplicates)
+    events = [(f"  [ADDED] {url}", "green") for url in added] + [
+        (f"  [DUPLICATE] {url}", "yellow") for url in duplicates
+    ]
+    if added and not safe_write(CFG.list_file, "\n".join(merged) + "\n"):
         return 0
     for msg, color in events:
         cprint(msg, color)
@@ -491,12 +545,14 @@ def run_gallery_dl(url: str) -> RunResult:
         else {"start_new_session": True}
     )
     start = time.monotonic()
+    output_opened = False
     timed_out = False
     code = 1
     last_reported_elapsed = -1
     report_progress(f"Downloading media: {url}", True)
     try:
         with CFG.log_file.open("wb") as out_f, err_path.open("wb") as err_f:
+            output_opened = True
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -524,7 +580,7 @@ def run_gallery_dl(url: str) -> RunResult:
                                 chunk.decode(output_encoding, "replace").rstrip("\r\n"),
                                 stream_name,
                             )
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - reader thread boundary
                     reader_errors.append(e)
                     reader_failed.set()
                 finally:
@@ -603,18 +659,24 @@ def run_gallery_dl(url: str) -> RunResult:
         report_progress("Processing download result...", False)
         out_bytes = b""
         err_bytes = b""
-        with contextlib.suppress(OSError):
-            out_bytes = CFG.log_file.read_bytes()
-        with contextlib.suppress(OSError):
-            err_bytes = err_path.read_bytes()
-            if err_bytes:
-                with CFG.log_file.open("ab") as f:
-                    f.write(err_bytes)
-        with contextlib.suppress(OSError):
-            err_path.unlink()
+        if output_opened:
+            with contextlib.suppress(OSError):
+                out_bytes = CFG.log_file.read_bytes()
+            with contextlib.suppress(OSError):
+                err_bytes = err_path.read_bytes()
+                if err_bytes:
+                    with CFG.log_file.open("ab") as f:
+                        f.write(err_bytes)
+            with contextlib.suppress(OSError):
+                err_path.unlink()
     if stop_requested():
         return RunResult(-1, interrupted=True)
-    return RunResult(code, out_bytes.decode("utf-8", "ignore"), err_bytes.decode("utf-8", "ignore"), timed_out=timed_out)
+    return RunResult(
+        code,
+        out_bytes.decode("utf-8", "replace"),
+        err_bytes.decode("utf-8", "replace"),
+        timed_out=timed_out,
+    )
 
 
 def combined_output(res: RunResult) -> str:
@@ -662,9 +724,10 @@ def last_error_line(err: str) -> str:
 
 def log_failure(msg: str) -> None:
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with contextlib.suppress(OSError):
-        with CFG.fail_log.open("a", encoding="utf-8", newline="\n") as f:
-            f.write(f"[{ts}] {msg}\n")
+    with contextlib.suppress(OSError), CFG.fail_log.open(
+        "a", encoding="utf-8", newline="\n"
+    ) as f:
+        f.write(f"[{ts}] {msg}\n")
 
 
 def try_archive_fallback(url: str, counters: Dict[str, int]) -> Optional[bool]:
@@ -712,6 +775,11 @@ def process_thread(
     has_more_work: bool = True,
     use_archive: bool = True,
 ) -> bool:
+    for key in (
+        "CYCLE_SUCCESS", "CYCLE_404", "CYCLE_ARCHIVED", "CYCLE_BLOCKED",
+        "CYCLE_FAILED", "CYCLE_SKIPPED", "CYCLE_UNSUPPORTED",
+    ):
+        counters.setdefault(key, 0)
     wait_if_paused()
     if stop_event.is_set():
         return False
@@ -812,6 +880,80 @@ def _self_test_stop_file() -> bool:
             stop_event.clear()
 
 
+@contextlib.contextmanager
+def instance_lock(directory: Path) -> Iterator[bool]:
+    """Hold an OS file lock so two monitors can't share one folder.
+
+    Yields True when the lock was acquired. The lock is released by the
+    OS if the process dies, so there is no stale-lock cleanup to do.
+    """
+    lock_path = directory / "monitor_4chan.lock"
+    handle = None
+    locked = False
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        handle = lock_path.open("a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError:
+            locked = False
+        yield locked
+    finally:
+        if handle is not None:
+            if locked:
+                with contextlib.suppress(OSError):
+                    if os.name == "nt":
+                        import msvcrt
+
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            handle.close()
+
+
+def parse_loop_count(text: str) -> Optional[int]:
+    """Parse a cycle count; None means invalid (never silently infinite)."""
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        value = int(text)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+def _non_negative_int(text: str) -> int:
+    value = parse_loop_count(text)
+    if value is None:
+        raise argparse.ArgumentTypeError(
+            f"expected a whole number of 0 or more, got {text!r} (0 = run forever)"
+        )
+    return value
+
+
+def prompt_loop_count() -> int:
+    """Ask for a cycle count until valid; EOF/KeyboardInterrupt propagate."""
+    while True:
+        answer = input("Loop Count: ")
+        value = parse_loop_count(answer)
+        if value is not None:
+            return value
+        cprint("Please enter a whole number: 0 = run forever, 1+ = that many cycles.", "yellow")
+
+
 def run_self_test() -> int:
     dead_err = "[4chan][error] HttpError: '404 Not Found' for 'https://a.4cdn.org/g/thread/2.json'\n"
     file_gone = (
@@ -884,6 +1026,20 @@ def run_self_test() -> int:
         ("404 image + timeout image is retried as error", classify(RunResult(4, err=mixed_dl_err)) == "error"),
         ("network error is retried", classify(RunResult(4, err="[4chan][error] ConnectionError: boom")) == "error"),
         ("version tuple padding", _version_tuple("1.28") == _version_tuple("1.28.0") and _version_tuple("1.29") > _version_tuple("1.28.9")),
+        (
+            "parse: angle brackets and sentence punctuation",
+            parse_urls("<https://boards.4chan.org/g/thread/42>.\n(https://boards.4chan.org/a/thread/7),")
+            == ["https://boards.4chan.org/g/thread/42", "https://boards.4chan.org/a/thread/7"],
+        ),
+        ("loop count: invalid never means infinite", parse_loop_count("-1") is None and parse_loop_count("abc") is None and parse_loop_count("") is None and parse_loop_count("0") == 0),
+        ("file size formatting", format_file_size(0) == "0 B" and format_file_size(1536) == "1.5 KiB"),
+        (
+            "merge dedupes by thread identity",
+            merge_url_lists(
+                ["https://boards.4chan.org/g/thread/1"],
+                ["https://boards.4channel.org/g/thread/1/slug", "https://boards.4chan.org/g/thread/2"],
+            )[1:] == (["https://boards.4chan.org/g/thread/2"], ["https://boards.4channel.org/g/thread/1/slug"]),
+        ),
         ("last_error_line includes downloader warning context", "ReadTimeoutError" in last_error_line(mixed_dl_err)),
         (
             "archive fallback URL generation",
@@ -903,23 +1059,48 @@ def run_self_test() -> int:
     return 0
 
 
-def main(argv: Optional[List[str]] = None, working_directory: Optional[Path] = None) -> None:
-    global CFG, stop_file
-    parser = argparse.ArgumentParser(description="Monitor and download 4chan threads using gallery-dl.")
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Monitor and download 4chan threads using gallery-dl.",
+        epilog=(
+            "Examples:\n"
+            "  python 4chan-Monitor.py                 interactive prompt\n"
+            "  python 4chan-Monitor.py --loops 0       run forever (Ctrl+C to stop)\n"
+            "  python 4chan-Monitor.py --loops 3 --no-pause\n"
+            "  python 4chan-Monitor.py --dry-run --loops 1 --no-clear\n"
+            "  python 4chan-Monitor.py --self-test"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version", version=f"4chan Thread Monitor {VERSION}")
     parser.add_argument("--dry-run", action="store_true", help="Show what would be downloaded without downloading")
-    parser.add_argument("--loops", type=int, default=None, help="Number of cycles (0 = infinite)")
+    parser.add_argument(
+        "--loops",
+        type=_non_negative_int,
+        default=None,
+        metavar="N",
+        help="Number of cycles to run (0 = run forever). Asked at startup if omitted",
+    )
     parser.add_argument("--no-clear", action="store_true", help="Don't clear screen between cycles")
     parser.add_argument("--no-pause", action="store_true", help="Don't wait for a key press before exiting")
     parser.add_argument("--no-update-check", action="store_true", help="Skip the PyPI update check at startup")
     parser.add_argument("--no-archive", action="store_true", help="Skip archive fallback when a thread 404s")
     parser.add_argument("--stop-file", type=Path, help="Stop gracefully when this file exists")
-    parser.add_argument("--self-test", action="store_true", help="Run internal self-tests")
-    args = parser.parse_args(argv)
+    parser.add_argument("--self-test", action="store_true", help="Run internal self-tests and exit")
+    return parser
+
+
+def main(argv: Optional[List[str]] = None, working_directory: Optional[Path] = None) -> int:
+    """Entry point. Returns a process exit code (GUI calls this in-process)."""
+    global CFG, stop_file
+    args = build_parser().parse_args(argv)
 
     if args.self_test:
-        sys.exit(run_self_test())
+        return run_self_test()
     stop_event.clear()
     stop_file = args.stop_file
+    if stop_file is not None and not stop_file.parent.exists():
+        cprint(f"[WARN] Stop file folder does not exist: {stop_file.parent}", "yellow")
     if working_directory is not None:
         directory = working_directory.resolve()
         CFG = replace(
@@ -932,19 +1113,32 @@ def main(argv: Optional[List[str]] = None, working_directory: Optional[Path] = N
             stats_file=directory / CFG.stats_file.name,
             fail_log=directory / CFG.fail_log.name,
         )
+    with instance_lock(CFG.list_file.parent) as acquired:
+        if not acquired:
+            cprint(
+                "[FATAL] Another monitor is already using this folder. "
+                "Stop it first, or choose a different working folder.",
+                "red",
+            )
+            return 1
+        return _run_monitor(args)
 
+
+def _run_monitor(args: argparse.Namespace) -> int:
     def clear_screen() -> None:
         if args.no_clear or not IS_TTY:
             return
         if USE_COLOR:
             sys.stdout.write("\033[2J\033[H")
             sys.stdout.flush()
+        elif os.name == "nt":
+            subprocess.run(["cmd", "/c", "cls"], check=False)
         else:
-            os.system("cls" if os.name == "nt" else "clear")
+            subprocess.run(["clear"], check=False)
 
     clear_screen()
     cprint("=" * 79, "cyan")
-    cprint(f"  4CHAN THREAD MONITOR - {VERSION}", "cyan")
+    cprint(f"  4CHAN THREAD MONITOR - v{VERSION}", "cyan")
     cprint("=" * 79, "cyan")
     print()
     if args.dry_run:
@@ -953,25 +1147,32 @@ def main(argv: Optional[List[str]] = None, working_directory: Optional[Path] = N
         cprint("[STARTUP] dry-run (gallery-dl check skipped)", "gray")
         print()
     else:
-        ver = check_gallery_dl()
+        try:
+            ver = check_gallery_dl()
+        except RuntimeError as error:
+            cprint(f"[FATAL] {error}", "red")
+            return 1
         if not args.no_update_check:
             check_pypi_update(ver)
     sanitize_list()
 
     if args.loops is not None:
-        max_loops = max(0, args.loops)
+        max_loops = args.loops
     else:
-        cprint("How many monitor cycles to run? (0 = infinite)", "white")
+        cprint("How many monitor cycles to run? (0 = run forever)", "white")
         try:
-            max_loops = max(0, int(input("Loop Count: ").strip() or "0"))
-        except ValueError:
-            max_loops = 0
+            max_loops = prompt_loop_count()
         except EOFError:
-            max_loops = 1
+            cprint(
+                "[EXIT] No input available. Pass --loops N for unattended runs "
+                "(0 = run forever).",
+                "yellow",
+            )
+            return 2
         except KeyboardInterrupt:
             print()
             cprint("[EXIT] Interrupted at prompt, exiting.", "yellow")
-            sys.exit(0)
+            return 130
         print()
         clear_screen()
 
@@ -995,6 +1196,8 @@ def main(argv: Optional[List[str]] = None, working_directory: Optional[Path] = N
                 signal.signal(getattr(signal, sig_name), on_signal)
 
     current_loop = 0
+    pending_counters: Optional[Dict[str, int]] = None
+    pending_dead: List[str] = []
 
     try:
         while not stop_event.is_set():
@@ -1050,6 +1253,8 @@ def main(argv: Optional[List[str]] = None, working_directory: Optional[Path] = N
                 "CYCLE_UNSUPPORTED": 0,
             }
             dead_accum: List[str] = []
+            pending_counters = counters
+            pending_dead = dead_accum
             is_last_cycle = max_loops > 0 and current_loop >= max_loops
             for idx, (label, url) in enumerate(jobs):
                 not_last_job = idx < queue_size - 1
@@ -1060,8 +1265,10 @@ def main(argv: Optional[List[str]] = None, working_directory: Optional[Path] = N
                 ):
                     break
             removed_count = remove_dead(dead_accum) if dead_accum else 0
+            pending_dead = []
             for total_key, cycle_key in COUNTER_MAP.items():
                 totals[total_key] += counters[cycle_key]
+            pending_counters = None
             if not args.dry_run:
                 save_stats(totals)
             if stop_event.is_set():
@@ -1101,6 +1308,13 @@ def main(argv: Optional[List[str]] = None, working_directory: Optional[Path] = N
         cprint("\n[INTERRUPTED] Saving...", "yellow")
         stop_event.set()
     finally:
+        # An interrupted cycle still counts: fold its counters (and dead
+        # threads found so far) into the lifetime totals before saving.
+        if pending_dead:
+            remove_dead(pending_dead)
+        if pending_counters is not None:
+            for total_key, cycle_key in COUNTER_MAP.items():
+                totals[total_key] += pending_counters[cycle_key]
         if not args.dry_run:
             save_stats(totals)
         proc = current_proc
@@ -1121,7 +1335,8 @@ def main(argv: Optional[List[str]] = None, working_directory: Optional[Path] = N
     print()
     if sys.stdin is not None and sys.stdin.isatty() and not args.no_pause and not stop_event.is_set():
         press_any_key_to_exit()
+    return 130 if stop_event.is_set() else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

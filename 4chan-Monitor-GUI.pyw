@@ -1,9 +1,20 @@
 #!/usr/bin/env pythonw
+"""Tkinter front end for the 4chan Thread Monitor.
+
+The monitor engine (4chan-Monitor.py) runs in a worker thread; every
+widget update happens on the Tk main thread via an event queue.
+"""
+
+from __future__ import annotations
 
 import contextlib
 import importlib.util
 import io
+import json
+import os
 import queue
+import shutil
+import subprocess
 import sys
 import threading
 import tkinter as tk
@@ -13,28 +24,146 @@ from tkinter import filedialog, messagebox, ttk
 from types import ModuleType
 from typing import Optional
 
-
 MONITOR_SCRIPT = Path(__file__).with_name("4chan-Monitor.py")
+
+THEMES = {
+    "light": {
+        "background": "#f2f5f9",
+        "surface": "#ffffff",
+        "text": "#172033",
+        "muted": "#667085",
+        "accent": "#2563eb",
+        "accent_active": "#1d4ed8",
+        "accent_disabled": "#a9bde8",
+        "border": "#dce3ed",
+        "select_bg": "#dbeafe",
+        "select_fg": "#1e3a8a",
+    },
+    "dark": {
+        "background": "#161a23",
+        "surface": "#202635",
+        "text": "#e8ecf4",
+        "muted": "#9aa5b8",
+        "accent": "#3b82f6",
+        "accent_active": "#2563eb",
+        "accent_disabled": "#33507e",
+        "border": "#39415a",
+        "select_bg": "#274b8f",
+        "select_fg": "#eaf1ff",
+    },
+}
+
+STATUS_DOT_COLORS = {
+    "stopped": "#98a2b3",
+    "running": "#12b76a",
+    "paused": "#f79009",
+    "stopping": "#f79009",
+    "error": "#f04438",
+}
+
+
+def settings_path() -> Path:
+    """Per-user settings file (theme, options, last folder)."""
+    if os.name == "nt":
+        base = Path(os.environ.get("APPDATA") or Path.home())
+        return base / "4chanThreadMonitor" / "settings.json"
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / "4chan-thread-monitor" / "settings.json"
+
+
+def load_settings() -> dict:
+    try:
+        data = json.loads(settings_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_settings(data: dict) -> None:
+    path = settings_path()
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def enable_high_dpi() -> None:
+    """Ask Windows for per-monitor DPI awareness before creating Tk."""
+    if os.name != "nt":
+        return
+    with contextlib.suppress(Exception):
+        import ctypes
+
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except (AttributeError, OSError):
+            ctypes.windll.user32.SetProcessDPIAware()
+
+
+class Tooltip:
+    """Small hover tooltip for a widget (stdlib only)."""
+
+    def __init__(self, widget: tk.Widget, text: str) -> None:
+        self.widget = widget
+        self.text = text
+        self.tip: Optional[tk.Toplevel] = None
+        widget.bind("<Enter>", self._show, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _show(self, _event=None) -> None:
+        if self.tip is not None:
+            return
+        x = self.widget.winfo_rootx() + 12
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        self.tip = tk.Toplevel(self.widget)
+        self.tip.wm_overrideredirect(True)
+        self.tip.wm_geometry(f"+{x}+{y}")
+        tk.Label(
+            self.tip,
+            text=self.text,
+            background="#172033",
+            foreground="#ffffff",
+            font=("Segoe UI", 8),
+            padx=8,
+            pady=4,
+        ).pack()
+
+    def _hide(self, _event=None) -> None:
+        if self.tip is not None:
+            self.tip.destroy()
+            self.tip = None
 
 
 class QueueWriter:
+    """stdout/stderr stand-in: forwards status lines to the GUI queue.
+
+    Written to from the worker thread (and signal handlers), so all
+    access to the partial-line buffer is lock-guarded.
+    """
+
     def __init__(self, events: queue.Queue) -> None:
         self.events = events
         self.pending = ""
+        self.last_fatal = ""
+        self._lock = threading.Lock()
 
     def write(self, text: str) -> int:
-        self.pending += text
-        while "\n" in self.pending:
-            line, self.pending = self.pending.split("\n", 1)
-            self._emit_status(line.rstrip("\r"))
+        with self._lock:
+            self.pending += text
+            while "\n" in self.pending:
+                line, self.pending = self.pending.split("\n", 1)
+                self._emit_status(line.rstrip("\r"))
         return len(text)
 
     def flush(self) -> None:
-        if self.pending:
-            self._emit_status(self.pending.rstrip("\r"))
-            self.pending = ""
+        with self._lock:
+            if self.pending:
+                self._emit_status(self.pending.rstrip("\r"))
+                self.pending = ""
 
     def _emit_status(self, line: str) -> None:
+        if "[FATAL]" in line:
+            self.last_fatal = line.strip()
         if line.startswith(
             ("[STARTUP]", "[PAUSED]", "[RESUMED]", "[INTERRUPTED]", "[CYCLE]")
         ) or any(
@@ -89,6 +218,12 @@ class MonitorGUI:
         self.worker: Optional[threading.Thread] = None
         self.active_directory: Optional[Path] = None
         self.downloaded_files = 0
+        self.downloaded_bytes = 0
+        self.downloaded_sizes: dict = {}
+        self.settings = load_settings()
+        self.theme_name = self.settings.get("theme", "light")
+        if self.theme_name not in THEMES:
+            self.theme_name = "light"
         self.stop_requested = False
         self.closing = False
         self.monitor_error: Optional[str] = None
@@ -96,16 +231,30 @@ class MonitorGUI:
         self.owns_pause = False
         self.owns_stop = False
 
+        saved_dir = self.settings.get("data_dir")
         self.data_dir = tk.StringVar(
-            value=str(data_dir or MONITOR_SCRIPT.parent.resolve())
+            value=str(
+                data_dir
+                or (saved_dir if saved_dir and Path(saved_dir).is_dir() else None)
+                or MONITOR_SCRIPT.parent.resolve()
+            )
         )
-        self.check_updates = tk.BooleanVar(value=False)
-        self.use_archive = tk.BooleanVar(value=True)
+        self.check_updates = tk.BooleanVar(
+            value=bool(self.settings.get("check_updates", False))
+        )
+        self.use_archive = tk.BooleanVar(
+            value=bool(self.settings.get("use_archive", True))
+        )
         self.status = tk.StringVar(value="Stopped")
         self.stats_summary = tk.StringVar(value="")
         self.downloaded_files_label = tk.StringVar(value="No files yet")
         self.url = tk.StringVar()
-        self.cycles = tk.StringVar(value="0")
+        saved_cycles = self.settings.get("cycles", "0")
+        self.cycles = tk.StringVar(
+            value=str(saved_cycles) if str(saved_cycles).isdigit() else "0"
+        )
+        self._url_placeholder = "Paste one or more thread URLs, then Add (Enter = normal queue)"
+        self._url_placeholder_active = False
 
         root.title("4chan Thread Monitor")
         screen_width = root.winfo_screenwidth()
@@ -126,6 +275,9 @@ class MonitorGUI:
         self._set_running(False)
         self.refresh_queues()
         self._set_wraplength(width)
+        self._bind_shortcuts()
+        self._show_url_placeholder()
+        self._set_status(self.status.get(), "stopped")
         root.after(100, self._drain_events)
         root.after(1500, self._refresh_while_running)
 
@@ -137,14 +289,7 @@ class MonitorGUI:
         style = ttk.Style(self.root)
         if "clam" in style.theme_names():
             style.theme_use("clam")
-        self.colors = {
-            "background": "#f2f5f9",
-            "surface": "#ffffff",
-            "text": "#172033",
-            "muted": "#667085",
-            "accent": "#2563eb",
-            "accent_active": "#1d4ed8",
-        }
+        self.colors = THEMES[self.theme_name]
         self.root.configure(background=self.colors["background"])
         style.configure("TFrame", background=self.colors["background"])
         style.configure("Card.TFrame", background=self.colors["surface"])
@@ -193,10 +338,28 @@ class MonitorGUI:
         style.map(
             "Primary.TButton",
             background=[
-                ("disabled", "#a9bde8"),
+                ("disabled", self.colors["accent_disabled"]),
                 ("active", self.colors["accent_active"]),
             ],
             foreground=[("disabled", "#f4f6fb"), ("!disabled", "#ffffff")],
+        )
+        style.configure(
+            "Treeview",
+            background=self.colors["surface"],
+            fieldbackground=self.colors["surface"],
+            foreground=self.colors["text"],
+            borderwidth=0,
+        )
+        style.configure(
+            "Treeview.Heading",
+            background=self.colors["background"],
+            foreground=self.colors["text"],
+            font=("Segoe UI", 9, "bold"),
+        )
+        style.map(
+            "Treeview",
+            background=[("selected", self.colors["select_bg"])],
+            foreground=[("selected", self.colors["select_fg"])],
         )
         style.configure("TButton", padding=(10, 7), font=("Segoe UI", 9))
         style.configure(
@@ -233,7 +396,13 @@ class MonitorGUI:
         header.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 8))
         ttk.Label(
             header, text="4chan Thread Monitor", style="Title.TLabel"
-        ).pack(anchor=tk.W)
+        ).pack(side=tk.LEFT, anchor=tk.W)
+        self.theme_button = ttk.Button(
+            header,
+            text="Dark mode" if self.theme_name == "light" else "Light mode",
+            command=self.toggle_theme,
+        )
+        self.theme_button.pack(side=tk.RIGHT, anchor=tk.E)
         folder_card = ttk.Frame(
             container, style="Card.TFrame", padding=(10, 8)
         )
@@ -253,6 +422,8 @@ class MonitorGUI:
             folder_card, text="Browse…", command=self._browse
         )
         self.browse_button.grid(row=0, column=2, padx=(8, 0))
+        self.directory_entry.bind("<Return>", lambda _e: self.refresh_queues())
+        self.directory_entry.bind("<FocusOut>", lambda _e: self.refresh_queues())
 
         options = ttk.Frame(
             container, style="Card.TFrame", padding=(10, 7)
@@ -263,13 +434,13 @@ class MonitorGUI:
         )
         update_check = ttk.Checkbutton(
             options,
-            text="Check gallery-dl updates at startup",
+            text="Check gallery-dl updates",
             variable=self.check_updates,
         )
         update_check.grid(row=0, column=0, sticky="w")
         archive_check = ttk.Checkbutton(
             options,
-            text="Try archive mirrors for dead threads",
+            text="Archive fallback for dead threads",
             variable=self.use_archive,
         )
         self.archive_check = archive_check
@@ -327,16 +498,20 @@ class MonitorGUI:
 
         self.normal_list = self._make_queue_list(self.queue_frame, 0)
         self.priority_list = self._make_queue_list(self.queue_frame, 1)
-        ttk.Button(
+        self.remove_normal_button = ttk.Button(
             self.queue_frame,
             text="Remove selected",
             command=lambda: self.remove_selected("normal"),
-        ).grid(row=3, column=0, sticky="w", pady=(8, 0))
-        ttk.Button(
+        )
+        self.remove_normal_button.grid(row=3, column=0, sticky="w", pady=(8, 0))
+        self.remove_priority_button = ttk.Button(
             self.queue_frame,
             text="Remove selected",
             command=lambda: self.remove_selected("priority"),
-        ).grid(row=3, column=1, sticky="w", padx=(8, 0), pady=(8, 0))
+        )
+        self.remove_priority_button.grid(
+            row=3, column=1, sticky="w", padx=(8, 0), pady=(8, 0)
+        )
 
         add_frame = ttk.Frame(
             container, style="Card.TFrame", padding=(10, 7)
@@ -353,6 +528,8 @@ class MonitorGUI:
         self.url_entry.bind(
             "<Return>", lambda _event: self.add_url("normal")
         )
+        self.url_entry.bind("<FocusIn>", self._hide_url_placeholder)
+        self.url_entry.bind("<FocusOut>", lambda _e: self._show_url_placeholder())
         self.add_normal_button = ttk.Button(
             add_frame,
             text="Add to normal",
@@ -404,6 +581,10 @@ class MonitorGUI:
             textvariable=self.downloaded_files_label,
             style="Muted.Card.TLabel",
         ).pack(side=tk.RIGHT)
+        self.open_file_button = ttk.Button(
+            downloads_header, text="Open selected", command=self._open_selected_file
+        )
+        self.open_file_button.pack(side=tk.RIGHT, padx=(0, 8))
         files_frame = ttk.Frame(output_card, style="Card.TFrame")
         files_frame.grid(row=1, column=0, sticky="nsew")
         files_frame.rowconfigure(0, weight=1)
@@ -436,6 +617,10 @@ class MonitorGUI:
         self.downloaded_files_view.grid(row=0, column=0, sticky="nsew")
         files_scrollbar.grid(row=0, column=1, sticky="ns")
         files_horizontal_scrollbar.grid(row=1, column=0, sticky="ew")
+        self.downloaded_files_view.bind(
+            "<Double-Button-1>", lambda _e: self._open_selected_file()
+        )
+        self._show_downloads_placeholder()
 
         controls = ttk.Frame(container)
         controls.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(8, 0))
@@ -458,20 +643,43 @@ class MonitorGUI:
             controls, text="Refresh queues", command=self.refresh_queues
         )
         self.refresh_button.pack(side=tk.LEFT, padx=(8, 0))
+        status_row = ttk.Frame(container)
+        status_row.grid(row=7, column=0, columnspan=3, sticky="ew")
+        status_row.columnconfigure(1, weight=1)
+        self.status_dot = tk.Label(
+            status_row,
+            text="\u25cf",
+            background=self.colors["background"],
+            foreground=STATUS_DOT_COLORS["stopped"],
+            font=("Segoe UI", 11),
+        )
+        self.status_dot.grid(row=0, column=0, sticky="nw", padx=(0, 6))
         self.status_label = ttk.Label(
-            container,
+            status_row,
             textvariable=self.status,
             style="Status.TLabel",
             anchor=tk.W,
             justify=tk.LEFT,
             wraplength=900,
         )
-        self.status_label.grid(
-            row=7, column=0, columnspan=3, sticky="ew", pady=(0, 0)
-        )
+        self.status_label.grid(row=0, column=1, sticky="ew")
+        self._tooltips = [
+            Tooltip(self.start_button, "Start monitoring (Ctrl+Enter)"),
+            Tooltip(self.pause_button, "Pause/resume after the current thread (Ctrl+P)"),
+            Tooltip(self.stop_button, "Stop gracefully and save stats (Ctrl+.)"),
+            Tooltip(self.refresh_button, "Reload queue files from disk (F5)"),
+            Tooltip(self.browse_button, "Choose the folder holding the queue files"),
+            Tooltip(self.add_normal_button, "Add URL(s) to the normal queue (Enter)"),
+            Tooltip(self.add_priority_button, "Priority threads are checked first each cycle"),
+            Tooltip(self.open_file_button, "Open the selected downloaded file"),
+            Tooltip(self.theme_button, "Switch light/dark theme (remembered)"),
+            Tooltip(
+                self.cycles_entry,
+                "0 = run forever until you stop it",
+            ),
+        ]
 
-    @staticmethod
-    def _make_queue_list(parent: ttk.Frame, column: int) -> tk.Listbox:
+    def _make_queue_list(self, parent: ttk.Frame, column: int) -> tk.Listbox:
         frame = ttk.Frame(parent, style="Card.TFrame")
         frame.grid(
             row=2,
@@ -489,12 +697,12 @@ class MonitorGUI:
             relief=tk.SOLID,
             borderwidth=1,
             highlightthickness=1,
-            highlightbackground="#dce3ed",
-            highlightcolor="#8eb2f5",
-            background="#ffffff",
-            foreground="#172033",
-            selectbackground="#dbeafe",
-            selectforeground="#1e3a8a",
+            highlightbackground=self.colors["border"],
+            highlightcolor=self.colors["accent"],
+            background=self.colors["surface"],
+            foreground=self.colors["text"],
+            selectbackground=self.colors["select_bg"],
+            selectforeground=self.colors["select_fg"],
             font=("Segoe UI", 9),
             exportselection=False,
         )
@@ -511,24 +719,146 @@ class MonitorGUI:
         horizontal_scrollbar.grid(row=1, column=0, sticky="ew")
         return listbox
 
+    # -- status, theme, settings, shortcuts -----------------------------
+
+    def _set_status(self, message: str, state: str = "running") -> None:
+        self.status.set(message)
+        with contextlib.suppress(tk.TclError, AttributeError):
+            self.status_dot.configure(
+                foreground=STATUS_DOT_COLORS.get(state, STATUS_DOT_COLORS["stopped"])
+            )
+
+    def _persist_settings(self) -> None:
+        self.settings.update(
+            {
+                "theme": self.theme_name,
+                "data_dir": self.data_dir.get(),
+                "check_updates": bool(self.check_updates.get()),
+                "use_archive": bool(self.use_archive.get()),
+                "cycles": self.cycles.get(),
+            }
+        )
+        save_settings(self.settings)
+
+    def toggle_theme(self) -> None:
+        self.theme_name = "dark" if self.theme_name == "light" else "light"
+        self._configure_styles()
+        for listbox in (self.normal_list, self.priority_list):
+            listbox.configure(
+                background=self.colors["surface"],
+                foreground=self.colors["text"],
+                selectbackground=self.colors["select_bg"],
+                selectforeground=self.colors["select_fg"],
+                highlightbackground=self.colors["border"],
+                highlightcolor=self.colors["accent"],
+            )
+        self.status_dot.configure(background=self.colors["background"])
+        self.theme_button.configure(
+            text="Dark mode" if self.theme_name == "light" else "Light mode"
+        )
+        self._persist_settings()
+
+    def _bind_shortcuts(self) -> None:
+        self.root.bind("<Control-Return>", lambda _e: self.start_monitor())
+        self.root.bind("<Control-p>", lambda _e: self.toggle_pause())
+        self.root.bind("<Control-period>", lambda _e: self.stop_monitor())
+        self.root.bind("<F5>", lambda _e: self.refresh_queues())
+        self.root.bind("<Control-l>", lambda _e: self.url_entry.focus_set())
+        self.normal_list.bind(
+            "<Delete>", lambda _e: self.remove_selected("normal")
+        )
+        self.priority_list.bind(
+            "<Delete>", lambda _e: self.remove_selected("priority")
+        )
+        self.normal_list.bind("<Control-c>", lambda _e: self._copy_selection("normal"))
+        self.priority_list.bind(
+            "<Control-c>", lambda _e: self._copy_selection("priority")
+        )
+
+    def _copy_selection(self, queue_name: str) -> str:
+        listbox = self.normal_list if queue_name == "normal" else self.priority_list
+        selected = [listbox.get(i) for i in listbox.curselection()]
+        if selected:
+            self.root.clipboard_clear()
+            self.root.clipboard_append("\n".join(selected))
+            self._set_status(
+                f"Copied {len(selected)} URL{'s' if len(selected) != 1 else ''}",
+                "running" if self.running else "stopped",
+            )
+        return "break"
+
+    def _show_url_placeholder(self) -> None:
+        if not self.url.get() and self.root.focus_get() is not self.url_entry:
+            self._url_placeholder_active = True
+            self.url.set(self._url_placeholder)
+            self.url_entry.configure(foreground=self.colors["muted"])
+
+    def _hide_url_placeholder(self, _event=None) -> None:
+        if self._url_placeholder_active:
+            self._url_placeholder_active = False
+            self.url.set("")
+            self.url_entry.configure(foreground=self.colors["text"])
+
+    def _url_input(self) -> str:
+        text = self.url.get()
+        if self._url_placeholder_active:
+            # Typing over a visible placeholder appends to it; keep only
+            # what the user actually typed.
+            if text.startswith(self._url_placeholder):
+                return text[len(self._url_placeholder):]
+            return text  # placeholder was replaced wholesale (e.g. paste)
+        return text
+
+    def _show_downloads_placeholder(self) -> None:
+        if not self.downloaded_files_view.get_children():
+            self.downloaded_files_view.insert(
+                "", tk.END, iid="placeholder",
+                values=("No files downloaded yet this run", ""),
+            )
+
+    def _open_selected_file(self) -> None:
+        selection = self.downloaded_files_view.selection()
+        if not selection or selection[0] == "placeholder":
+            self._set_status(
+                "Select a downloaded file first",
+                "running" if self.running else "stopped",
+            )
+            return
+        path = Path(self.downloaded_files_view.item(selection[0], "values")[0])
+        if not path.is_file():
+            messagebox.showerror("File not found", f"This file no longer exists:\n{path}")
+            return
+        try:
+            if os.name == "nt":
+                os.startfile(path)  # noqa: S606 - user-selected local file
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(path)])
+            else:
+                subprocess.Popen(["xdg-open", str(path)])
+        except OSError as error:
+            messagebox.showerror("Could not open file", str(error))
+
     def _clear_downloaded_files(self) -> None:
         self.downloaded_files_view.delete(
             *self.downloaded_files_view.get_children()
         )
         self.downloaded_files = 0
+        self.downloaded_bytes = 0
+        self.downloaded_sizes = {}
         self.downloaded_files_label.set("No files yet")
+        self._show_downloads_placeholder()
 
-    @staticmethod
-    def _format_file_size(size: int) -> str:
-        value = float(size)
-        for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-            if value < 1024 or unit == "TiB":
-                return f"{int(value)} {unit}" if unit == "B" else f"{value:.1f} {unit}"
-            value /= 1024
-        return f"{value:.1f} TiB"
+    def _format_file_size(self, size: int) -> str:
+        return self.monitor.format_file_size(size)
 
     def _record_downloaded_file(self, line: str) -> None:
-        candidate = Path(line.strip().strip('"'))
+        text = line.strip().strip('"')
+        # gallery-dl prefixes already-downloaded (skipped) files with "# ".
+        if text.startswith("# "):
+            text = text[2:].strip()
+        if not text or text.startswith("["):
+            return
+        candidate = Path(text)
         if not candidate.is_absolute():
             candidate = (self.active_directory or Path.cwd()) / candidate
         try:
@@ -540,28 +870,45 @@ class MonitorGUI:
             return
 
         display_path = str(path)
-        for item in self.downloaded_files_view.get_children():
-            values = self.downloaded_files_view.item(item, "values")
-            if values and values[0] == display_path:
-                self.downloaded_files_view.item(
-                    item, values=(display_path, self._format_file_size(size))
-                )
-                self.downloaded_files_view.move(item, "", 0)
-                self.downloaded_files_view.see(item)
-                return
+        if "placeholder" in self.downloaded_files_view.get_children():
+            self.downloaded_files_view.delete("placeholder")
+        previous_size = self.downloaded_sizes.get(display_path)
+        if previous_size is not None:
+            self.downloaded_bytes += size - previous_size
+            self.downloaded_sizes[display_path] = size
+            for item in self.downloaded_files_view.get_children():
+                values = self.downloaded_files_view.item(item, "values")
+                if values and values[0] == display_path:
+                    self.downloaded_files_view.item(
+                        item, values=(display_path, self._format_file_size(size))
+                    )
+                    self.downloaded_files_view.move(item, "", 0)
+                    self.downloaded_files_view.see(item)
+                    break
+            self._update_downloaded_label()
+            return
 
         item = self.downloaded_files_view.insert(
             "", 0, values=(display_path, self._format_file_size(size))
         )
+        self.downloaded_sizes[display_path] = size
         self.downloaded_files += 1
-        self.downloaded_files_label.set(
-            f"{self.downloaded_files} file"
-            f"{'s' if self.downloaded_files != 1 else ''} this run"
-        )
+        self.downloaded_bytes += size
+        self._update_downloaded_label()
         children = self.downloaded_files_view.get_children()
         if len(children) > 200:
             self.downloaded_files_view.delete(children[-1])
         self.downloaded_files_view.see(item)
+
+    def _update_downloaded_label(self) -> None:
+        if not self.downloaded_files:
+            self.downloaded_files_label.set("No files yet")
+            return
+        self.downloaded_files_label.set(
+            f"{self.downloaded_files} file"
+            f"{'s' if self.downloaded_files != 1 else ''} this run"
+            f" \u00b7 {self._format_file_size(self.downloaded_bytes)} total"
+        )
 
     def _browse(self) -> None:
         selected = filedialog.askdirectory(
@@ -589,16 +936,14 @@ class MonitorGUI:
         if not running:
             self.pause_button.configure(text="Pause")
             self.stop_button.configure(text="Stop")
+            self.start_button.configure(text="Start monitoring")
 
     def _set_queue_controls(self, running: bool) -> None:
+        # Lists stay enabled while running so they can be scrolled/copied;
+        # only removal is locked (the engine owns the files then).
         state = tk.DISABLED if running else tk.NORMAL
-        for child in self.queue_frame.winfo_children():
-            if isinstance(child, (ttk.Button, ttk.Entry)):
-                child.configure(state=state)
-            elif isinstance(child, ttk.Frame):
-                for nested in child.winfo_children():
-                    if isinstance(nested, tk.Listbox):
-                        nested.configure(state=state)
+        self.remove_normal_button.configure(state=state)
+        self.remove_priority_button.configure(state=state)
 
     def _report_callback_exception(self, exception_type, error, tb) -> None:
         detail = "".join(traceback.format_exception(exception_type, error, tb))
@@ -608,7 +953,7 @@ class MonitorGUI:
             if saved
             else "Could not save the error details to a file."
         )
-        self.status.set(f"GUI error: {error}. {details}")
+        self._set_status(f"GUI error: {error}. {details}", "error")
         messagebox.showerror(
             "GUI error",
             f"{error}\n\n{details}",
@@ -647,9 +992,9 @@ class MonitorGUI:
             priority = self._read_queue("priority")
         except OSError as error:
             if self.running:
-                self.status.set(f"Queue refresh failed: {error}")
+                self._set_status(f"Queue refresh failed: {error}", "error")
             else:
-                self.status.set(f"Queue read error: {error}")
+                self._set_status(f"Queue read error: {error}", "error")
             return
         self._replace_list(self.normal_list, normal)
         self._replace_list(self.priority_list, priority)
@@ -657,27 +1002,17 @@ class MonitorGUI:
         self.priority_count.set(f"{len(priority)} threads")
         self._refresh_stats()
         if not self.running:
-            self.status.set(f"Stopped | {len(priority)} priority, {len(normal)} normal")
+            hint = " | add a thread URL below to get started" if not (normal or priority) else ""
+            self._set_status(
+                f"Stopped | {len(priority)} priority, {len(normal)} normal{hint}",
+                "stopped",
+            )
 
     def _refresh_stats(self) -> None:
         directory = self.active_directory or Path(self.data_dir.get()).expanduser()
-        stats = self.monitor.DEFAULT_STATS.copy()
-        try:
-            lines = (directory / self.monitor.CFG.stats_file.name).read_text(
-                encoding="utf-8-sig"
-            ).splitlines()
-        except FileNotFoundError:
-            lines = []
-        except OSError:
-            self.stats_summary.set("Lifetime statistics unavailable")
-            return
-        for line in lines:
-            key, separator, value = line.partition("=")
-            if separator and key.strip() in stats:
-                try:
-                    stats[key.strip()] = max(0, int(value.strip()))
-                except ValueError:
-                    continue
+        stats = self.monitor.load_stats_from(
+            directory / self.monitor.CFG.stats_file.name
+        )
         self.stats_summary.set(
             "Lifetime: "
             f"{stats['TOTAL_SESSIONS']} sessions | {stats['TOTAL_CYCLES']} cycles | "
@@ -710,59 +1045,77 @@ class MonitorGUI:
             listbox.yview_moveto(top_fraction)
 
     def _refresh_while_running(self) -> None:
-        if self.running:
-            self.refresh_queues()
-        self.root.after(1500, self._refresh_while_running)
+        try:
+            if self.running:
+                self.refresh_queues()
+            self.root.after(1500, self._refresh_while_running)
+        except tk.TclError:
+            pass  # window is being destroyed
 
     def add_url(self, queue_name: str) -> None:
-        parsed = self.monitor.parse_urls(self.url.get())
-        if len(parsed) != 1:
-            messagebox.showerror("Invalid URL", "Enter one valid HTTP(S) thread URL.")
+        parsed = self.monitor.parse_urls(self._url_input())
+        if not parsed:
+            messagebox.showerror(
+                "Invalid URL",
+                "Enter at least one valid HTTP(S) thread URL.\n"
+                "Example: https://boards.4chan.org/g/thread/123456789",
+            )
             return
         try:
             normal = self._read_queue("normal")
             priority = self._read_queue("priority")
             if queue_name == "normal" and self.running:
-                added = self._add_to_drop_box(parsed[0], normal, priority)
+                added, duplicates = self._add_to_drop_box(parsed, normal, priority)
                 self.url.set("")
-                if added:
-                    self.status.set("Added to normal queue for the next cycle")
+                self._show_url_placeholder()
+                self._set_status(
+                    f"Queued {added} for the next cycle"
+                    + (f" ({duplicates} already queued)" if duplicates else ""),
+                    "running",
+                )
                 return
-            key = self.monitor.dedupe_key(parsed[0])
-            if any(
-                self.monitor.dedupe_key(existing) == key
-                for existing in normal + priority
-            ):
-                self.status.set("That thread is already in this queue")
-                return
-            urls = normal if queue_name == "normal" else priority
-            urls.append(parsed[0])
-            self._write_queue(queue_name, urls)
+            existing = normal if queue_name == "normal" else priority
+            other = priority if queue_name == "normal" else normal
+            _merged, added_list, duplicates = self.monitor.merge_url_lists(
+                existing + other, parsed
+            )
+            added = [u for u in added_list]
+            if added:
+                self._write_queue(queue_name, existing + added)
         except OSError as error:
             messagebox.showerror("Queue update failed", str(error))
             return
         self.url.set("")
+        self._show_url_placeholder()
         self.refresh_queues()
+        if added:
+            self._set_status(
+                f"Added {len(added)} to {queue_name} queue"
+                + (f" ({len(duplicates)} already queued)" if duplicates else ""),
+                "stopped",
+            )
+        else:
+            self._set_status("Already in a queue - nothing added", "stopped")
 
-    def _add_to_drop_box(self, url: str, normal, priority) -> bool:
+    def _add_to_drop_box(self, urls, normal, priority):
         if self.active_directory is None:
             raise OSError("Monitor working folder is unavailable")
         pending_path = self.active_directory / self.monitor.CFG.new_box.name
         pending = self.monitor.read_urls(pending_path)
         if pending is None:
             raise OSError(f"Could not read {pending_path}")
-        key = self.monitor.dedupe_key(url)
-        if any(
-            self.monitor.dedupe_key(existing) == key
-            for existing in normal + priority + pending
-        ):
-            self.status.set("That thread is already queued")
-            return False
-        content = "\n".join(pending + [url]) + "\n"
-        self.monitor.atomic_write(pending_path, content)
-        return True
+        _merged, added, duplicates = self.monitor.merge_url_lists(
+            normal + priority + pending, urls
+        )
+        if added:
+            content = "\n".join(pending + added) + "\n"
+            self.monitor.atomic_write(pending_path, content)
+        return len(added), len(duplicates)
 
     def remove_selected(self, queue_name: str) -> None:
+        if self.running:
+            self._set_status("Stop monitoring before removing threads", "running")
+            return
         listbox = self.normal_list if queue_name == "normal" else self.priority_list
         selected = listbox.curselection()
         if not selected:
@@ -790,10 +1143,45 @@ class MonitorGUI:
             return
         stop_file = directory / "stop_4chan.txt"
         if stop_file.exists():
-            messagebox.showerror(
+            if not messagebox.askyesno(
                 "Stop marker exists",
-                f"Remove the stale stop marker before starting:\n{stop_file}",
+                "A stop marker from a previous run is still in this folder:\n"
+                f"{stop_file}\n\nRemove it and start monitoring?",
+                parent=self.root,
+            ):
+                return
+            try:
+                stop_file.unlink()
+            except OSError as error:
+                messagebox.showerror("Could not remove stop marker", str(error))
+                return
+        if not shutil.which("gallery-dl"):
+            messagebox.showerror(
+                "gallery-dl not found",
+                "gallery-dl is not on your PATH, so downloads cannot run.\n\n"
+                "Install it with:\n    pip install gallery-dl\n\n"
+                "Then restart this app (or open a new terminal and check "
+                "`gallery-dl --version`).",
+                parent=self.root,
             )
+            return
+        try:
+            queued = len(self._read_queue("normal")) + len(
+                self._read_queue("priority")
+            )
+        except OSError:
+            queued = -1
+        if (
+            queued == 0
+            and not (directory / self.monitor.CFG.new_box.name).exists()
+            and not messagebox.askyesno(
+                "Queues are empty",
+                "No threads are queued. The monitor will wait for URLs "
+                "added to the normal queue.\n\nStart anyway?",
+                parent=self.root,
+            )
+        ):
+            self.url_entry.focus_set()
             return
 
         try:
@@ -819,12 +1207,14 @@ class MonitorGUI:
         self.monitor.stop_event.clear()
         self.monitor.progress_callback = self._queue_progress
         self.monitor.download_output_callback = self._queue_download_output
+        self._persist_settings()
         self._clear_downloaded_files()
         self._set_running(True)
+        self.start_button.configure(text="Monitoring\u2026")
         self.pause_button.configure(
             text="Resume" if (directory / "pause_4chan.txt").exists() else "Pause"
         )
-        self.status.set("Starting...")
+        self._set_status("Starting\u2026", "running")
         self.worker = threading.Thread(
             target=self._run_monitor, args=(args,), daemon=True
         )
@@ -834,14 +1224,20 @@ class MonitorGUI:
         writer = QueueWriter(self.events)
         try:
             with contextlib.redirect_stdout(writer), contextlib.redirect_stderr(writer):
-                self.monitor.main(args, working_directory=self.active_directory)
+                return_code = self.monitor.main(
+                    args, working_directory=self.active_directory
+                )
+            if return_code not in (None, 0, 130):
+                detail = writer.last_fatal or f"Monitor exited with code {return_code}"
+                self.monitor_error_saved = self._save_runtime_error(detail)
+                self.events.put(("error", detail))
         except SystemExit as error:
             if error.code not in (None, 0):
                 return_code = error.code if isinstance(error.code, int) else 1
-                detail = f"Monitor exited with code {return_code}"
+                detail = writer.last_fatal or f"Monitor exited with code {return_code}"
                 self.monitor_error_saved = self._save_runtime_error(detail)
                 self.events.put(("error", detail))
-        except Exception:
+        except Exception:  # worker boundary: report, never die silently
             detail = traceback.format_exc()
             self.monitor_error_saved = self._save_runtime_error(detail)
             self.events.put(("error", detail))
@@ -879,9 +1275,15 @@ class MonitorGUI:
             if very_compact:
                 self.header_frame.grid_remove()
                 self.queue_header.grid_remove()
+                self.stats_card.grid_remove()
             else:
                 self.header_frame.grid()
                 self.queue_header.grid()
+                self.stats_card.grid()
+            # Give the queues a fair share of a short window instead of
+            # letting the downloads table (taller request) starve them.
+            self.container.rowconfigure(3, weight=2 if very_compact else 3)
+            self.container.rowconfigure(6, weight=1 if very_compact else 2)
             self.normal_list.configure(height=2 if very_compact else 3 if compact else 5)
             self.priority_list.configure(height=2 if very_compact else 3 if compact else 5)
             self.downloaded_files_view.configure(
@@ -890,7 +1292,7 @@ class MonitorGUI:
             self.downloaded_files_view.column(
                 "path", width=max(160, event.width - 190)
             )
-            if event.width < 800:
+            if event.width < 680:
                 self.archive_check.grid(
                     row=1, column=0, sticky="w", pady=(4, 0)
                 )
@@ -923,26 +1325,32 @@ class MonitorGUI:
                 pause_file.unlink()
                 self.owns_pause = False
                 self.pause_button.configure(text="Pause")
-                self.status.set("Resuming...")
+                self._set_status("Resuming\u2026", "running")
             else:
-                pause_file.touch(exist_ok=False)
-                self.owns_pause = True
+                try:
+                    pause_file.touch(exist_ok=False)
+                    self.owns_pause = True
+                except FileExistsError:
+                    self.owns_pause = False  # created externally; just sync UI
                 self.pause_button.configure(text="Resume")
-                self.status.set("Pause requested...")
+                self._set_status("Pause requested\u2026", "paused")
         except OSError as error:
             messagebox.showerror("Pause control failed", str(error))
 
-    def stop_monitor(self) -> None:
+    def stop_monitor(self) -> bool:
+        """Request a graceful stop. Returns False if the request failed."""
         if not self.running or self.active_directory is None:
-            return
+            return False
         if self.stop_requested:
-            return
+            return True
         try:
             (self.active_directory / "stop_4chan.txt").touch(exist_ok=False)
+            self.owns_stop = True
+        except FileExistsError:
+            self.owns_stop = False  # someone else already requested a stop
         except OSError as error:
             messagebox.showerror("Stop request failed", str(error))
-            return
-        self.owns_stop = True
+            return False
         self.stop_requested = True
         self.pause_button.configure(state=tk.DISABLED)
         self.stop_button.configure(state=tk.DISABLED)
@@ -952,46 +1360,51 @@ class MonitorGUI:
             self.add_priority_button,
         ):
             control.configure(state=tk.DISABLED)
-        self.status.set("Stopping gracefully...")
+        self._set_status("Stopping gracefully\u2026", "stopping")
+        return True
 
     def _drain_events(self) -> None:
         exited = False
-        for _ in range(300):
-            try:
-                kind, value = self.events.get_nowait()
-            except queue.Empty:
-                break
-            if kind == "line":
-                if value.startswith("[PAUSED]"):
-                    self.status.set("Paused")
-                elif value.startswith("[RESUMED]"):
-                    self.status.set("Running")
-                elif value.startswith("[INTERRUPTED]"):
-                    self.status.set("Stopping gracefully...")
-                elif "[OK]" in value:
-                    self.status.set("Download complete")
-                elif "[FAILED]" in value or "[BLOCKED]" in value:
-                    self.status.set(value.strip())
-                elif value.startswith("[CYCLE]") or value.startswith(" CYCLE:"):
-                    self.status.set("Starting cycle...")
-            elif kind == "progress":
-                message, _active = value
-                self.status.set(self._progress_status(message))
-            elif kind == "download_output":
-                line, stream = value
-                if stream == "stdout":
-                    self._record_downloaded_file(line)
-            elif kind == "error":
-                self.monitor_error = value
-                summary = value.strip().splitlines()[-1] if value.strip() else "Unknown error"
-                self.status.set(f"Monitor error: {summary}")
-            elif kind == "exit":
-                exited = True
-        if exited:
-            self._monitor_exited()
-            if self.closing:
-                return
-        self.root.after(100, self._drain_events)
+        try:
+            for _ in range(300):
+                try:
+                    kind, value = self.events.get_nowait()
+                except queue.Empty:
+                    break
+                if kind == "line":
+                    if value.startswith("[PAUSED]"):
+                        self._set_status("Paused - delete pause file or press Resume", "paused")
+                    elif value.startswith("[RESUMED]"):
+                        self._set_status("Running", "running")
+                    elif value.startswith("[INTERRUPTED]"):
+                        self._set_status("Stopping gracefully\u2026", "stopping")
+                    elif "[FATAL]" in value:
+                        self._set_status(value.strip(), "error")
+                    elif "[OK]" in value:
+                        self._set_status("Download complete", "running")
+                    elif "[FAILED]" in value or "[BLOCKED]" in value:
+                        self._set_status(value.strip(), "error")
+                    elif value.startswith(("[CYCLE]", " CYCLE:")):
+                        self._set_status("Starting cycle\u2026", "running")
+                elif kind == "progress":
+                    message, _active = value
+                    self._set_status(self._progress_status(message), "running")
+                elif kind == "download_output":
+                    line, stream = value
+                    if stream == "stdout":
+                        self._record_downloaded_file(line)
+                elif kind == "error":
+                    self.monitor_error = value
+                    summary = value.strip().splitlines()[-1] if value.strip() else "Unknown error"
+                    self._set_status(f"Monitor error: {summary}", "error")
+                elif kind == "exit":
+                    exited = True
+        finally:
+            if exited:
+                self._monitor_exited()
+            if not self.closing:
+                with contextlib.suppress(tk.TclError):
+                    self.root.after(100, self._drain_events)
 
     def _monitor_exited(self) -> None:
         self.worker = None
@@ -1006,7 +1419,7 @@ class MonitorGUI:
                     except FileNotFoundError:
                         pass
                     except OSError as error:
-                        self.status.set(f"Could not remove {name}: {error}")
+                        self._set_status(f"Could not remove {name}: {error}", "error")
         self.owns_pause = False
         self.owns_stop = False
         was_stopped_by_user = self.stop_requested
@@ -1022,7 +1435,7 @@ class MonitorGUI:
             return
         if self.monitor_error:
             summary = self.monitor_error.strip().splitlines()[-1]
-            self.status.set(f"Stopped after error: {summary}")
+            self._set_status(f"Stopped after error: {summary}", "error")
             details = (
                 f"Full details were saved to:\n{self._error_log_path()}"
                 if self.monitor_error_saved
@@ -1034,9 +1447,9 @@ class MonitorGUI:
                 parent=self.root,
             )
         elif was_stopped_by_user:
-            self.status.set("Stopped by user")
+            self._set_status("Stopped by user", "stopped")
         else:
-            self.status.set("Stopped")
+            self._set_status("Stopped", "stopped")
 
     @staticmethod
     def _progress_status(message: str) -> str:
@@ -1060,22 +1473,24 @@ class MonitorGUI:
             self.closing = True
             self._monitor_exited()
             return
+        # Only mark closing if the stop request succeeded; otherwise keep
+        # the window open so the user sees the error and can retry.
         if messagebox.askyesno(
             "Monitor is running",
             "Stop monitoring and close the window?",
             parent=self.root,
-        ):
+        ) and self.stop_monitor():
             self.closing = True
-            self.stop_monitor()
 
 
 def main() -> None:
+    enable_high_dpi()
     root = None
     try:
         root = tk.Tk()
         MonitorGUI(root)
         root.mainloop()
-    except Exception as error:
+    except Exception as error:  # last-resort startup error dialog
         details = traceback.format_exc()
         with contextlib.suppress(OSError):
             Path(__file__).with_suffix(".error.log").write_text(

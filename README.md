@@ -17,11 +17,13 @@ This is a Python rewrite of an earlier Windows batch script (`4chan-threads-moni
 - **Graceful Ctrl+C**: the first press kills the running `gallery-dl` process and saves stats; the second forces an immediate exit
 - **Hang protection**: any single `gallery-dl` run is killed after 10 minutes
 - **Persistent statistics**: lifetime counters survive between sessions
-- **Dry-run mode** and a built-in **self-test**
+- **Dry-run mode**, a built-in **self-test**, and a unit-test suite (`tests/`)
+- **Single-instance lock**: two monitors (GUI and/or CLI) can't share one working folder and corrupt each other's queue/stats files
+- **GUI polish**: light/dark theme (remembered), status indicator, tooltips, keyboard shortcuts, multi-URL paste, downloaded-file totals with open-on-double-click, and settings that persist between runs
 
 ## Requirements
 
-- Python 3.7+
+- Python 3.9+ (Tkinter included with the standard Windows installer)
 - [gallery-dl](https://github.com/mikf/gallery-dl) available on your `PATH`
 
 The script itself uses only the Python standard library.
@@ -29,9 +31,9 @@ The script itself uses only the Python standard library.
 ## Installation
 
 ```bash
-git clone https://github.com/<your-username>/<your-repo>.git
-cd <your-repo>
-pip install gallery-dl
+git clone https://github.com/L1S24BSSE0071/4chan-Monitor-PythonVersion.git
+cd 4chan-Monitor-PythonVersion
+pip install -r requirements.txt
 ```
 
 ## Quick start
@@ -42,7 +44,7 @@ On Windows, double-click `Start-GUI.vbs`. It launches the GUI through `pythonw.e
 pyw -3 .\4chan-Monitor-GUI.pyw
 ```
 
-Add thread URLs to the normal or priority queue in the window, choose how many cycles to run (`0` means indefinitely), then select **Start monitoring**. The window sizes itself to the available screen and condenses its layout on shorter displays. While monitoring, new normal URLs are queued for the next cycle. The download panel lists file paths reported by gallery-dl and their actual on-disk sizes; files appear as gallery-dl reports them, including downloads recovered through archive mirrors. The full-width status line shows monitor state and download elapsed time without an estimated percentage. The GUI runs the monitor engine in-process, so it does not open a command terminal or launch a second copy of the monitor. Startup or runtime errors are shown directly; runtime details are saved to `4chan-Monitor-GUI.error.log` when possible.
+Add thread URLs to the normal or priority queue in the window (paste several at once; duplicates across both queues are skipped), choose how many cycles to run (`0` means indefinitely), then select **Start monitoring**. If `gallery-dl` is missing or both queues are empty, the GUI tells you before starting instead of failing silently. Your theme, folder, cycle count and options are remembered for next time. The window sizes itself to the available screen and condenses its layout on shorter displays. While monitoring, new normal URLs are queued for the next cycle. The download panel lists file paths reported by gallery-dl and their actual on-disk sizes, with a running file count and total size; double-click a row (or select it and choose **Open selected**) to open the file. Files appear as gallery-dl reports them, including downloads recovered through archive mirrors and already-downloaded files gallery-dl skips. The full-width status line shows monitor state and download elapsed time without an estimated percentage. The GUI runs the monitor engine in-process, so it does not open a command terminal or launch a second copy of the monitor. Startup or runtime errors are shown directly; runtime details are saved to `4chan-Monitor-GUI.error.log` when possible.
 
 To run the command-line version instead:
 
@@ -76,6 +78,7 @@ Downloads are saved wherever gallery-dl is configured to put them. By default th
 | `--stop-file PATH`  | Stop gracefully when the specified file exists                                    |
 | `--self-test`       | Run the built-in sanity checks and exit                                            |
 | `--help`            | Show usage information                                                             |
+| `--version`         | Show the monitor version and exit                                                  |
 
 Examples:
 
@@ -86,7 +89,7 @@ python 4chan-Monitor.py --dry-run --loops 1 --no-clear
 python 4chan-Monitor.py --self-test
 ```
 
-> **Tip:** for unattended runs (services, scheduled tasks), pass `--loops` and `--no-pause` so the script doesn't wait for input at startup or exit.
+> **Tip:** for unattended runs (services, scheduled tasks), pass `--loops` and `--no-pause` so the script doesn't wait for input at startup or exit. Invalid or negative `--loops` values are rejected (they never silently mean "run forever"), and the exit code is `0` on a clean finish, `1` on a fatal startup error, `2` when no cycle count could be read, and `130` when interrupted with Ctrl+C.
 >
 > **Note:** `--dry-run` doesn't download anything or modify `stats_4chan.txt`, but it still sanitizes `threads_4chan.txt` and merges `new_4chan.txt`.
 
@@ -104,6 +107,7 @@ All files live in the directory you run the script from.
 | `log_4chan.txt`      | Raw output of the most recent `gallery-dl` run (overwritten for each thread)             |
 | `failures_4chan.txt` | Append-only, timestamped record of removals, blocks and failures                         |
 | `stats_4chan.txt`    | Lifetime counters (`key=value` format, written atomically)                               |
+| `monitor_4chan.lock` | Single-instance lock for the working folder (released automatically on exit/crash)       |
 
 ## How it works
 
@@ -168,6 +172,8 @@ File names are configured in the same place.
 | Create `pause_4chan.txt` | Pause after the current thread                                           |
 | Delete `pause_4chan.txt` | Resume                                                                   |
 
+GUI shortcuts: `Ctrl+Enter` start, `Ctrl+P` pause/resume, `Ctrl+.` stop, `F5` refresh queues, `Ctrl+L` jump to the URL box, `Enter` in the URL box adds to the normal queue, `Delete` removes selected threads, `Ctrl+C` copies selected URLs.
+
 ## Statistics
 
 `stats_4chan.txt` keeps running totals across sessions:
@@ -188,7 +194,10 @@ A per-cycle summary is printed after each cycle, and a full summary when the ses
 ## Troubleshooting
 
 **`gallery-dl not found in PATH`**
-Install it with `pip install gallery-dl` and make sure your Python scripts directory is on `PATH`. Check with `gallery-dl --version`.
+Install it with `pip install gallery-dl` and make sure your Python scripts directory is on `PATH`. Check with `gallery-dl --version`. The GUI checks this before starting and shows the same guidance.
+
+**`Another monitor is already using this folder`**
+A GUI or CLI monitor is already running against that working folder. Stop it first, or pick a different folder — this lock prevents queue/stats corruption from two writers.
 
 **Constant `[BLOCKED]` messages**
 4chan or Cloudflare is rate-limiting you. Increase `base_thread_sleep` and `blocked_sleep`, or shorten your thread list.
@@ -198,6 +207,16 @@ Create `threads_4chan.txt` in the folder you're running from, or drop URLs into 
 
 **A thread was removed but should still be alive**
 Check `failures_4chan.txt` for the reason, and `log_4chan.txt` for the last gallery-dl output.
+
+## Development
+
+```bash
+python 4chan-Monitor.py --self-test          # built-in sanity checks
+python -m unittest discover -s tests -v      # unit tests (no network, gallery-dl mocked)
+ruff check 4chan-Monitor.py 4chan-Monitor-GUI.pyw tests/test_monitor.py
+```
+
+See `POLISH_NOTES.md` for the latest fix/polish changelog.
 
 ## Responsible use
 

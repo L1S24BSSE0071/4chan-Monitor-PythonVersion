@@ -1,3 +1,103 @@
+# Polish notes - v1.2.2 (2026-12-19)
+
+Regression hunt over v1.2.1 (two independent read-only probes, CLI +
+GUI under Xvfb, every finding reproduced before fixing). Stdlib
+only; formats backward compatible; auto-deletion/notifications
+still default off.
+
+## High
+- **GUI Export could overwrite the monitor's own files** in the
+  chosen working folder (own-file check used the launch folder, not
+  the selected one), and `stop_4chan.txt` / `monitor_4chan.lock`
+  were missing from the refusal list entirely - exporting a summary
+  over the stop file stopped a running monitor, and exporting over
+  the lock file replaced the locked inode. Both fixed.
+- **A 404 on the final retry was silently dropped** (the v1.2.1
+  confirmation recheck consumed a retry attempt): no mark, no
+  counter, no log. The recheck now gets its own attempt, including
+  with `--retries 0`.
+
+## Medium
+- **Media-file 404s can never mark a thread dead**, whatever log
+  category gallery-dl uses (`[http][error]` for an image URL
+  previously classified dead); files downloaded in the same run
+  also veto dead/unsupported marking. Thread/API/archive 404s
+  still mark dead. (Research: gallery-dl logs deleted images under
+  `[downloader.http]` and thread failures under the extractor
+  category, but the category is not guaranteed across versions, so
+  classification now keys off the URL in the error line.)
+- **Small windows starved the queue lists** (unmapped/invisible at
+  720x520-640): stats/downloads cards now hide on short windows so
+  both lists stay visible.
+- **Persisting settings silently rewrote invalid values**, worst
+  case cycles -> 0 (run forever) on theme toggle/close. Invalid
+  entries now keep their last valid saved value.
+- **Dry-run hung on a pause marker** and `--dry-run --loops 0`
+  spun preview cycles at full speed; dry-run ignores pause and
+  previews one cycle for loops=0.
+- **Lock-open failure crashed** GUI callbacks (lock path is a
+  directory / unwritable folder); now reported as not-acquired.
+- **Re-adding a still-queued dead thread** (GUI add, CLI/GUI
+  import, drop-box) now clears the dead mark - explicit re-add
+  means recheck. Import/drop-box partial failures no longer strand
+  marks; dead-mark clearing failures surface instead of silently
+  reporting success.
+- Archive recovery counts files on disk even if the archive run
+  then hit an error/block; downloaded-file counting ignores
+  non-path stdout chatter; drop-box absorb no longer duplicates
+  priority threads into normal when the priority queue is
+  unreadable; auto-remove keeps marks when a queue is unreadable.
+- Disk-full now exits 1 (fatal), not 130 (interrupted), and the
+  completion sound no longer plays for interrupted/external stops.
+- Export to a symlink loop tracebacked; clean error now. Queue
+  sanitize warns when truncating over the 10,000 cap instead of
+  silently dropping URLs. `--prune-dead` on an unreadable queue
+  exits 1 like the other standalone actions.
+- **Archive fallback transient failures no longer terminal-mark**
+  (CLI probe report follow-up): a rate-limited / timed-out /
+  network-error archive check previously printed "Not found in any
+  archive" and marked the thread dead forever. It now stays
+  retryable next cycle (blocked pauses like a normal rate-limit);
+  only a confirmed archive miss marks dead.
+- Prune failures (unreadable queue, corrupt status file, failed
+  rewrite) now report failure - CLI exit 1, GUI error dialog -
+  instead of exit 0 / "Pruned". Import reports URLs dropped by the
+  10,000 cap instead of silently truncating. Dry-run export preview
+  refuses the monitor's own files like the real export.
+- Classification survives timestamped gallery-dl `output.log`
+  formats and the old "No suitable extractor found" wording;
+  `--limit-rate` magnitude is suffix-aware (`100000G` rejected,
+  `100001` bytes/s accepted); status `last_checked` tolerates
+  timezone travel (2-day future window); status cap covers both
+  queues (20,000 marks); own-file check is case-insensitive on
+  Windows (`THREADS_4CHAN.TXT`).
+
+## Low / polish
+- Hidden-selection memory expires for removed threads and folder
+  switches (no resurrecting auto-selected rows); evicted download
+  rows re-insert when re-reported; Ctrl+Enter/Ctrl+./Ctrl+P work
+  from entries, Ctrl+E/I/P/L are case-insensitive; error dialogs no
+  longer hold the instance lock; Export/Summary on a nonexistent
+  folder error instead of writing empty files; prune counts unique
+  threads; BOM-prefixed settings load; removing from one queue
+  keeps status if the thread remains in the other.
+
+## Verification (Linux VM, Windows target)
+- Ruff 0.17.8 clean; `py_compile` clean.
+- `--self-test` 34/34 (2 new). Unit tests: 81 pass (25 new).
+- GUI smoke under Xvfb at 1100x820, 720x520, 720x640, 900x600:
+  lists mapped at every size, persist-invalid-cycles, selection
+  expiry, own-file export refusal.
+- Dry-run tree-hash identical across monitor/prune/export/import.
+- CI steps simulated locally in order; workflow unchanged.
+
+## Still to verify on Windows (Zohaib)
+- See `4chan-monitor-verify-steps.md`: CI result, Start-GUI.vbs,
+  themes, small window, dry-run, one live run, dead-thread marking,
+  pause/stop timing, completion sound.
+
+---
+
 # Polish notes - v1.2.1 (2026-12-19)
 
 Adversarial bug-hunt pass over v1.2.0 (two independent read-only

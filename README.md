@@ -110,7 +110,7 @@ python 4chan-Monitor.py --self-test
 
 > **Tip:** for unattended runs (services, scheduled tasks), pass `--loops` and `--no-pause` so the script doesn't wait for input at startup or exit. Invalid or negative `--loops` values are rejected (they never silently mean "run forever"), and the exit code is `0` on a clean finish, `1` on a fatal startup error, `2` when no cycle count could be read, and `130` when interrupted with Ctrl+C.
 >
-> **Note:** `--dry-run` modifies nothing at all: no downloads, no queue sanitizing or drop-box merge (drop-box URLs are only previewed), no stats, not even the lock file. Combined with `--prune-dead`, `--import-queue` or `--export-queue` it previews that action instead of performing it. Only one standalone action (`--status`, `--prune-dead`, `--export-queue`, `--import-queue`) may be given per run.
+> **Note:** `--dry-run` modifies nothing at all: no downloads, no queue sanitizing or drop-box merge (drop-box URLs are only previewed), no stats, not even the lock file. Combined with `--prune-dead`, `--import-queue` or `--export-queue` it previews that action instead of performing it. Only one standalone action (`--status`, `--prune-dead`, `--export-queue`, `--import-queue`) may be given per run. `--dry-run --loops 0` previews a single cycle and exits (a dry run has no rest between cycles, so "forever" would spin).
 
 ## Files
 
@@ -148,7 +148,7 @@ Each cycle the monitor:
 | Deleted individual image (`404`/`410` warning) in an otherwise live thread | Counted as success (partial download)                                                                      |
 | Output contains `Unsupported URL`                                          | Marked unsupported and skipped (removed only with `--auto-remove-dead`)                                    |
 | Exit code 0, or a `429`/`403` block anywhere in the output                 | Never marked dead: success counts as success, a block is transient and the thread stays queued             |
-| Output contains thread `404`/`410` `HttpError` or `NotFoundError`          | Tries matching 4chan archive mirror(s) once (unless `--no-archive`), then marks the thread archived/dead and skips it in later cycles |
+| Output contains thread `404`/`410` `HttpError` or `NotFoundError`          | Tries matching 4chan archive mirror(s) once (unless `--no-archive`), then marks the thread archived/dead and skips it in later cycles. If the archive check itself is rate-limited or fails transiently, the thread is kept retryable and rechecked next cycle instead of being marked dead |
 | Extractor `429`/`403`/`ChallengeError`, or every image blocked            | Logged as blocked, pauses 5 minutes, thread stays in the queue (one blocked image in a downloaded thread is just a partial download) |
 | Any other failure                                                          | Retried up to 3 times (10 s apart), then logged and kept for the next cycle                                |
 | `gallery-dl` runs longer than 10 minutes                                   | Killed and treated as a failure                                                                            |
@@ -231,7 +231,7 @@ A GUI or CLI monitor is already running against that working folder. Stop it fir
 Create `threads_4chan.txt` in the folder you're running from, or drop URLs into `new_4chan.txt`.
 
 **A thread is marked dead but should still be alive**
-Check `failures_4chan.txt` for the reason, and `log_4chan.txt` for the last gallery-dl output. To make the monitor check it again, remove it from the queue and re-add it (GUI, import, or the `new_4chan.txt` drop-box) — re-adding clears the dead mark — or delete its entry from `thread_status_4chan.json` while the monitor is stopped.
+Check `failures_4chan.txt` for the reason, and `log_4chan.txt` for the last gallery-dl output. To make the monitor check it again, re-add it (GUI add, import, or the `new_4chan.txt` drop-box) — re-adding clears the dead mark even if it is still queued — or delete its entry from `thread_status_4chan.json` while the monitor is stopped.
 
 ## Development
 

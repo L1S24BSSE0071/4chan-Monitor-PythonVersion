@@ -24,11 +24,11 @@ import time
 import urllib.request
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 
 
 @dataclass(frozen=True)
@@ -77,7 +77,10 @@ MAX_QUEUE_BYTES = 5 * 1024 * 1024
 MAX_STATS_VALUE = 999_999_999
 MAX_LOG_BYTES = 4 * 1024 * 1024
 FAIL_LOG_MAX_BYTES = 1024 * 1024
-MAX_STATUS_BYTES = 5 * 1024 * 1024
+MAX_STATUS_BYTES = 10 * 1024 * 1024
+# Two queues can each hold MAX_QUEUE_URLS, so status marks for
+# every queued thread need twice that headroom.
+MAX_STATUS_ENTRIES = 2 * MAX_QUEUE_URLS
 # gallery-dl --limit-rate values, e.g. 500k, 2.5M (verified against
 # the gallery-dl man page; ranges like 800k-2M are not accepted here).
 LIMIT_RATE_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)([kKmMgG]?)$")
@@ -87,6 +90,8 @@ MAX_CYCLES = 100_000
 THREAD_STATES = ("waiting", "ok", "dead", "archived", "unsupported", "blocked", "error")
 TERMINAL_STATES = frozenset({"dead", "archived", "unsupported"})
 QUIET = False
+DRY_RUN = False
+FATAL_STOP = False
 
 ARCHIVE_MAP = {
     "desuarchive.org": {
@@ -103,24 +108,33 @@ ARCHIVE_MAP = {
 
 # Log-line patterns are anchored to the start of a line: gallery-dl
 # prints downloaded file paths on stdout, and a path containing
-# bracketed text must never be mistaken for an error log line.
+# bracketed text must never be mistaken for an error log line. An
+# optional leading timestamp is allowed because gallery-dl's
+# output.log format is user-configurable; without it a timestamped
+# format would make every dead/blocked thread classify as a plain
+# error and retry forever.
+_LOG_PREFIX = (
+    r"^[ \t]*(?:\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}"
+    r"(?:[.,]\d+)?[ \t]+)?"
+)
 THREAD_GONE_RE = re.compile(
-    r"^[ \t]*\[(?!(?:downloader\b|download\]))[^\]]+\]\[error\]\s+(?:HttpError:\s*'?(?:404|410)\b|NotFoundError:)",
+    _LOG_PREFIX + r"\[(?!(?:downloader\b|download\]))[^\]]+\]\[error\]\s+(?:HttpError:\s*'?(?:404|410)\b|NotFoundError:)",
     re.I | re.M,
 )
-BLOCKED_RE = re.compile(r"^[ \t]*\[[^\]]+\]\[(?:error|warning)\]\s+(?:(?:HttpError:\s*)?'?(?:429|403)\b|ChallengeError:)", re.I | re.M)
+BLOCKED_RE = re.compile(_LOG_PREFIX + r"\[[^\]]+\]\[(?:error|warning)\]\s+(?:(?:HttpError:\s*)?'?(?:429|403)\b|ChallengeError:)", re.I | re.M)
 EXTRACTOR_BLOCKED_RE = re.compile(
-    r"^[ \t]*\[(?!(?:downloader\b|download\]))[^\]]+\]\[(?:error|warning)\]\s+(?:(?:HttpError:\s*)?'?(?:429|403)\b|ChallengeError:)",
+    _LOG_PREFIX + r"\[(?!(?:downloader\b|download\]))[^\]]+\]\[(?:error|warning)\]\s+(?:(?:HttpError:\s*)?'?(?:429|403)\b|ChallengeError:)",
     re.I | re.M,
 )
-UNSUPPORTED_RE = re.compile(r"^[ \t]*\[[^\]]+\]\[error\]\s+Unsupported URL", re.I | re.M)
-ERROR_LINE_RE = re.compile(r"^[ \t]*\[[^\]]+\]\[error\]", re.I | re.M)
-FAILED_DL_RE = re.compile(r"^[ \t]*\[[^\]]+\]\[error\]\s+Failed to download", re.I | re.M)
-DL_WARN_RE = re.compile(r"^[ \t]*\[downloader[^\]]*\]\[warning\]", re.I | re.M)
-DL_404_WARN_RE = re.compile(r"^[ \t]*\[downloader[^\]]*\]\[warning\]\s+(?:HttpError:\s*)?'?(?:404|410)\b", re.I | re.M)
-DL_404_ERR_RE = re.compile(r"^[ \t]*\[downloader[^\]]*\]\[error\]\s+(?:HttpError:\s*)?'?(?:404|410)\b", re.I | re.M)
+# Very old gallery-dl releases said "No suitable extractor found".
+UNSUPPORTED_RE = re.compile(_LOG_PREFIX + r"\[[^\]]+\]\[error\]\s+(?:Unsupported URL|No suitable extractor found)", re.I | re.M)
+ERROR_LINE_RE = re.compile(_LOG_PREFIX + r"\[[^\]]+\]\[error\]", re.I | re.M)
+FAILED_DL_RE = re.compile(_LOG_PREFIX + r"\[[^\]]+\]\[error\]\s+Failed to download", re.I | re.M)
+DL_WARN_RE = re.compile(_LOG_PREFIX + r"\[downloader[^\]]*\]\[warning\]", re.I | re.M)
+DL_404_WARN_RE = re.compile(_LOG_PREFIX + r"\[downloader[^\]]*\]\[warning\]\s+(?:HttpError:\s*)?'?(?:404|410)\b", re.I | re.M)
+DL_404_ERR_RE = re.compile(_LOG_PREFIX + r"\[downloader[^\]]*\]\[error\]\s+(?:HttpError:\s*)?'?(?:404|410)\b", re.I | re.M)
 FILE_GONE_RE = re.compile(
-    r"^[ \t]*(?:\[[^\]]+\]\[warning\]|\[downloader[^\]]*\]\[error\])\s+(?:HttpError:\s*)?'?(?:404|410)\b",
+    _LOG_PREFIX + r"(?:\[[^\]]+\]\[warning\]|\[downloader[^\]]*\]\[error\])\s+(?:HttpError:\s*)?'?(?:404|410)\b",
     re.I | re.M,
 )
 
@@ -251,8 +265,11 @@ def validate_limit_rate(rate: str) -> bool:
     match = LIMIT_RATE_RE.match(rate.strip())
     if not match:
         return False
-    value = float(match.group(1))
-    return 0 < value <= 100_000
+    # Judge the effective rate, not the bare number: 100000G is
+    # absurd, 100001 (bytes/s) is fine, 0.0001k is under 1 B/s.
+    multiplier = {"": 1, "k": 1_000, "m": 1_000_000, "g": 1_000_000_000}
+    effective = float(match.group(1)) * multiplier[match.group(2).lower()]
+    return 1 <= effective <= 1_000_000_000
 
 
 def jittered(seconds: float) -> float:
@@ -280,12 +297,24 @@ def count_downloaded_files(out: str) -> tuple:
     """
     new = skipped = 0
     for line in out.splitlines():
-        text = line.strip()
+        text = line.strip().strip('"')
         if not text or text.startswith("["):
             continue
         if re.match(r"(?i)(warning|error):", text):
             continue
-        if text.startswith("# "):
+        is_skipped = text.startswith("# ")
+        if is_skipped:
+            text = text[2:].strip()
+        # Only path-like lines count: postprocessor/other chatter on
+        # stdout must not inflate file counts (or veto dead-marking).
+        if not re.search(
+            r"(?:[/\\][^/\\]+|\.(?:jpe?g|png|gif|webp|webm|mp4|mov|"
+            r"mkv|zip|json|txt|pdf|mp3|wav|flac|ogg|avif|bmp|tiff?|svg))$",
+            text,
+            re.I,
+        ):
+            continue
+        if is_skipped:
             skipped += 1
         else:
             new += 1
@@ -342,7 +371,10 @@ def atomic_write(path: Path, content: str) -> None:
     # Writing through a symlinked queue/status file must update the
     # target, not silently replace the link with a regular file.
     if path.is_symlink():
-        path = path.resolve()
+        try:
+            path = path.resolve()
+        except RuntimeError as error:  # symlink loop
+            raise OSError(str(error)) from error
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
     try:
@@ -447,18 +479,27 @@ def _extract_url(line: str) -> Optional[str]:
     return urls[0] if urls else None
 
 
-def parse_urls(text: str) -> List[str]:
+def _parse_urls_capped(text: str):
+    """``(urls, truncated)``: unique URLs up to the queue cap, plus
+    how many further unique URLs the cap dropped (so import can
+    report them instead of silently losing threads)."""
     seen: Set[str] = set()
     out: List[str] = []
+    truncated = 0
     for line in text.splitlines():
         for cleaned in _extract_urls(line):
             key = dedupe_key(cleaned)
             if key not in seen:
                 seen.add(key)
-                out.append(cleaned)
-                if len(out) >= MAX_QUEUE_URLS:
-                    return out
-    return out
+                if len(out) < MAX_QUEUE_URLS:
+                    out.append(cleaned)
+                else:
+                    truncated += 1
+    return out, truncated
+
+
+def parse_urls(text: str) -> List[str]:
+    return _parse_urls_capped(text)[0]
 
 
 def _decode_bytes(raw: bytes) -> str:
@@ -557,6 +598,19 @@ def sanitize_list(dry_run: bool = False) -> None:
             cprint(f"[WARN] {path} is unreadable right now; skipping sanitize", "yellow")
             continue
         urls = parse_urls(raw_text)
+        total_valid = len({
+            dedupe_key(u)
+            for ln in raw_text.splitlines()
+            for u in _extract_urls(ln)
+        })
+        if total_valid > MAX_QUEUE_URLS:
+            cprint(
+                f"[WARN] {path.name}: {total_valid} valid URLs exceeds "
+                f"the {MAX_QUEUE_URLS} queue cap; "
+                f"{'would keep' if dry_run else 'keeping'} the first "
+                f"{MAX_QUEUE_URLS}",
+                "yellow",
+            )
         dropped = _dropped_line_count(raw_text, len(urls))
         if dropped:
             cprint(
@@ -647,10 +701,14 @@ def _valid_status_entry(entry: object) -> Optional[dict]:
             when = datetime.strptime(checked, "%Y-%m-%d %H:%M:%S")
         except ValueError:
             when = None
+        # Allow up to 2 days "future": the file may have been
+        # written in a timezone ahead of this clock (e.g. PKT file
+        # read on a UTC machine). Absurd hand-edited dates still go.
         clean["last_checked"] = (
             checked
             if when is not None
             and when <= datetime.now().replace(microsecond=0)
+            + timedelta(days=2)
             else ""
         )
     else:
@@ -683,7 +741,7 @@ def load_thread_status(path: Optional[Path] = None) -> Dict[str, dict]:
         clean = _valid_status_entry(entry)
         if clean is not None and isinstance(key, str):
             status[dedupe_key(clean["url"])] = clean
-    if len(status) > MAX_QUEUE_URLS:
+    if len(status) > MAX_STATUS_ENTRIES:
         ranked = sorted(
             status.items(),
             key=lambda item: (
@@ -692,12 +750,12 @@ def load_thread_status(path: Optional[Path] = None) -> Dict[str, dict]:
             ),
             reverse=True,
         )
-        status = dict(ranked[:MAX_QUEUE_URLS])
+        status = dict(ranked[:MAX_STATUS_ENTRIES])
     return status
 
 
 def save_thread_status(status: Dict[str, dict], path: Optional[Path] = None) -> bool:
-    if len(status) > MAX_QUEUE_URLS:
+    if len(status) > MAX_STATUS_ENTRIES:
         # Bound growth from threads long gone from the queues: keep
         # terminal marks first, then the most recently checked.
         ranked = sorted(
@@ -708,7 +766,7 @@ def save_thread_status(status: Dict[str, dict], path: Optional[Path] = None) -> 
             ),
             reverse=True,
         )
-        status = dict(ranked[:MAX_QUEUE_URLS])
+        status = dict(ranked[:MAX_STATUS_ENTRIES])
     return safe_write(
         path or CFG.status_file,
         json.dumps(status, indent=1, sort_keys=True) + "\n",
@@ -786,14 +844,36 @@ def format_status_table(
     return "\n".join(lines)
 
 
+def _status_file_corrupt(path: Path) -> bool:
+    """True when a status file exists but cannot be parsed at all
+    (load_thread_status would silently treat it as empty)."""
+    try:
+        if path.stat().st_size == 0:
+            return False
+        if path.stat().st_size > MAX_STATUS_BYTES:
+            return True
+        data = json.loads(_decode_bytes(path.read_bytes()))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, RecursionError):
+        return True
+    return not isinstance(data, dict)
+
+
 def prune_dead_threads(directory: Optional[Path] = None) -> int:
     """Remove terminal-state threads from both queues + status file.
 
     Status marks are only dropped for threads actually removed (or no
     longer queued): if a queue is unreadable or its rewrite fails, the
     marks stay, so dead threads are not silently re-checked.
+    Returns the number removed, or -1 when the prune could not be
+    completed (unreadable queue, corrupt status, failed rewrite) so
+    callers never report a failed prune as success.
     """
     base = directory or CFG.list_file.parent
+    if _status_file_corrupt(base / CFG.status_file.name):
+        cprint("[WARN] Status file is corrupt; prune skipped", "yellow")
+        return -1
     status = load_thread_status(base / CFG.status_file.name)
     dead_keys = {
         key for key, entry in status.items() if entry.get("state") in TERMINAL_STATES
@@ -805,9 +885,10 @@ def prune_dead_threads(directory: Optional[Path] = None) -> int:
         current = read_urls(base / name)
         if current is None:
             cprint(f"[WARN] {name} is unreadable; prune skipped", "yellow")
-            return 0
+            return -1
         queues[name] = current
     removed = 0
+    failed = False
     still_queued = set()
     for name, current in queues.items():
         kept = [u for u in current if dedupe_key(u) not in dead_keys]
@@ -816,12 +897,18 @@ def prune_dead_threads(directory: Optional[Path] = None) -> int:
         if safe_write(base / name, "\n".join(kept) + ("\n" if kept else "")):
             removed += len(current) - len(kept)
         else:
+            failed = True
             still_queued.update(
                 dedupe_key(u) for u in current if dedupe_key(u) in dead_keys
             )
     for key in dead_keys - still_queued:
         status.pop(key, None)
-    save_thread_status(status, base / CFG.status_file.name)
+    if not save_thread_status(status, base / CFG.status_file.name):
+        failed = True
+    if failed:
+        cprint("[WARN] Prune could not finish writing; marks kept "
+               "for threads still queued", "yellow")
+        return -1
     return removed
 
 
@@ -834,18 +921,38 @@ def is_runtime_path(path: Path, directory: Optional[Path] = None) -> bool:
     base = directory or CFG.list_file.parent
     try:
         resolved = path.resolve()
-    except OSError:
+    except (OSError, RuntimeError):  # RuntimeError: symlink loop
         return False
     names = (
         CFG.list_file, CFG.priority_box, CFG.new_box, CFG.pause_file,
         CFG.stats_file, CFG.fail_log, CFG.status_file, CFG.log_file,
+        Path("stop_4chan.txt"), Path("monitor_4chan.lock"),
     )
-    return any(resolved == (base / item.name).resolve() for item in names)
+    for item in names:
+        try:
+            candidate = (base / item.name).resolve()
+        except (OSError, RuntimeError):
+            continue
+        if resolved == candidate:
+            return True
+        # NTFS is case-insensitive but resolve() may preserve the
+        # typed case for a not-yet-existing export target, so
+        # THREADS_4CHAN.TXT must still count as the queue file.
+        if os.name == "nt" and (
+            str(resolved).casefold() == str(candidate).casefold()
+        ):
+            return True
+    return False
 
 
-def export_queue_file(path: Path, normal: List[str], priority: List[str]) -> None:
+def export_queue_file(
+    path: Path,
+    normal: List[str],
+    priority: List[str],
+    directory: Optional[Path] = None,
+) -> None:
     """Export queues as JSON (``.json``) or plain URL text."""
-    if is_runtime_path(path):
+    if is_runtime_path(path, directory):
         raise OSError(
             f"refusing to overwrite the monitor's own file: {path}"
         )
@@ -864,7 +971,10 @@ def export_queue_file(path: Path, normal: List[str], priority: List[str]) -> Non
 
 
 def import_queue_file_split(path: Path):
-    """Read a queue file as ``(priority, normal, invalid_count)``.
+    """Read a queue file as ``(priority, normal, invalid, truncated)``.
+
+    ``truncated`` counts unique URLs dropped by the per-list queue
+    cap, so a huge import file never loses threads silently.
 
     JSON exports keep their priority/normal split; plain text (and a
     bare JSON list / ``urls`` key) imports into the normal queue.
@@ -875,9 +985,9 @@ def import_queue_file_split(path: Path):
         raise OSError(f"{path} is too large to import")
     raw = _decode_bytes(path.read_bytes())
     if path.suffix.lower() != ".json":
-        urls = parse_urls(raw)
+        urls, truncated = _parse_urls_capped(raw)
         invalid = _dropped_line_count(raw, len(urls))
-        return [], urls, invalid
+        return [], urls, invalid, truncated
     try:
         data = json.loads(raw)
     except RecursionError:
@@ -902,19 +1012,21 @@ def import_queue_file_split(path: Path):
     else:
         raise ValueError("not a queue export: expected a JSON object or list")
     invalid = 0
+    truncated = 0
     parsed = []
     for values in (priority_values, normal_values):
         strings = [v for v in values if isinstance(v, str)]
         invalid += len(values) - len(strings)
-        urls = parse_urls("\n".join(strings))
+        urls, dropped = _parse_urls_capped("\n".join(strings))
+        truncated += dropped
         invalid += sum(1 for v in strings if not _extract_urls(v))
         parsed.append(urls)
-    return parsed[0], parsed[1], invalid
+    return parsed[0], parsed[1], invalid, truncated
 
 
 def import_queue_file(path: Path) -> List[str]:
     """Read URLs from an exported .json/.txt queue file (validated)."""
-    priority, normal, _invalid = import_queue_file_split(path)
+    priority, normal, _invalid, _truncated = import_queue_file_split(path)
     merged, _added, _dupes = merge_url_lists(priority, normal)
     return merged
 
@@ -953,7 +1065,11 @@ def build_session_summary(
 
 
 def absorb_new_box_urls() -> List[str]:
-    """Merge the drop-box into the main queue; return URLs added."""
+    """Merge the drop-box into the main queue.
+
+    Returns added URLs plus already-queued duplicates (the caller
+    clears dead marks for both: re-adding means recheck).
+    """
     if not CFG.new_box.exists():
         return []
     try:
@@ -969,7 +1085,11 @@ def absorb_new_box_urls() -> List[str]:
     existing = read_urls(CFG.list_file)
     if existing is None:
         return []
-    priority = read_urls(CFG.priority_box) or []
+    priority = read_urls(CFG.priority_box)
+    if priority is None:
+        # Don't duplicate priority threads into normal (or delete
+        # the drop-box) when the priority queue can't be read.
+        return []
     raw_text = _decode_bytes(raw)
     incoming = parse_urls(raw_text)
     invalid = _dropped_line_count(raw_text, len(incoming))
@@ -1006,7 +1126,10 @@ def absorb_new_box_urls() -> List[str]:
         with contextlib.suppress(OSError):
             if CFG.new_box.read_bytes() == raw:
                 CFG.new_box.unlink()
-    return added
+    # Duplicates included: deliberately re-adding a queued-but-dead
+    # thread via the drop-box means "recheck it", so the caller
+    # clears terminal marks for these too.
+    return added + duplicates
 
 
 def absorb_new_box() -> int:
@@ -1014,6 +1137,8 @@ def absorb_new_box() -> int:
 
 
 def wait_if_paused() -> None:
+    if DRY_RUN:
+        return  # a preview must not hang on a pause marker
     if stop_requested():
         return
     if not CFG.pause_file.exists():
@@ -1038,13 +1163,26 @@ def remove_dead_keys(dead_urls: List[str]) -> Set[str]:
     if not dead_keys:
         return set()
     removed_keys: Set[str] = set()
+    still_queued: Set[str] = set()
     for path in (CFG.list_file, CFG.priority_box):
         current = read_urls(path)
+        if current is None:
+            # Unreadable queue may still hold the thread: keep its
+            # mark so it is not silently re-checked next cycle.
+            still_queued |= dead_keys
+            continue
         if not current:
             continue
         kept = [u for u in current if dedupe_key(u) not in dead_keys]
-        if len(kept) < len(current) and safe_write(path, "\n".join(kept) + ("\n" if kept else "")):
+        if len(kept) == len(current):
+            continue
+        if safe_write(path, "\n".join(kept) + ("\n" if kept else "")):
             removed_keys.update(dedupe_key(u) for u in current if dedupe_key(u) in dead_keys)
+        else:
+            still_queued.update(
+                dedupe_key(u) for u in current if dedupe_key(u) in dead_keys
+            )
+    removed_keys -= still_queued
     if removed_keys:
         cprint(f"[CLEANUP] Removed {len(removed_keys)} dead threads from list", "yellow")
     return removed_keys
@@ -1250,6 +1388,39 @@ def _count_both(pattern: re.Pattern, res: RunResult) -> int:
     return len(pattern.findall(res.out)) + len(pattern.findall(res.err))
 
 
+_MEDIA_URL_RE = re.compile(
+    r"https?://(?:i\.4cdn\.org|is\d*\.4chan(?:nel)?\.org|"
+    r"media\.4cdn\.org)/[^\s'\"]*"
+    r"|[^\s'\"]+\.(?:jpe?g|png|gif|webp|webm|mp4)(?:[?#][^\s'\"]*)?",
+    re.I,
+)
+
+
+def _thread_gone(res: RunResult) -> bool:
+    """True for a thread-level 404/410, not a single media file.
+
+    gallery-dl normally logs a deleted image under
+    ``[downloader.http]``, but the category for a media 404 is not
+    guaranteed across versions: a line like
+    ``[http][error] HttpError: '404 Not Found' for
+    'https://i.4cdn.org/g/9.jpg'`` must not mark the whole thread
+    dead. Lines whose URL is a media file are ignored here; a
+    thread/API/archive URL (or no URL at all) still counts.
+    """
+    for text in (res.out, res.err):
+        for line in text.splitlines():
+            if not THREAD_GONE_RE.search(line):
+                continue
+            urls = re.findall(r"https?://[^\s'\"]+", line)
+            if urls and all(
+                _MEDIA_URL_RE.search(url) and "/thread/" not in url
+                for url in urls
+            ):
+                continue
+            return True
+    return False
+
+
 def classify(res: RunResult) -> str:
     # Exit code 0 wins: gallery-dl recovered from any warnings it
     # logged, so error text alone must never mark a live thread dead.
@@ -1263,6 +1434,8 @@ def classify(res: RunResult) -> str:
     # blocked *image* in an otherwise downloaded thread is a partial
     # download, not a reason to pause everything for five minutes.
     if _search_both(EXTRACTOR_BLOCKED_RE, res):
+        # Extractor-level block pauses everything even if some files
+        # landed first (Cloudflare); it is never terminal.
         return "blocked"
     if _search_both(BLOCKED_RE, res):
         new_files, skipped_files = count_downloaded_files(res.out)
@@ -1274,9 +1447,15 @@ def classify(res: RunResult) -> str:
             BLOCKED_RE, res
         )
         return "error" if other_warns > 0 else "blocked"
-    if _search_both(UNSUPPORTED_RE, res):
-        return "unsupported"
-    if _search_both(THREAD_GONE_RE, res):
+    if _search_both(UNSUPPORTED_RE, res) or _thread_gone(res):
+        # Files were downloaded/skipped in this same run, so the
+        # thread plainly existed: never terminal-mark it from error
+        # text that arrived alongside real output.
+        new_files, skipped_files = count_downloaded_files(res.out)
+        if new_files + skipped_files > 0:
+            return "partial"
+        if _search_both(UNSUPPORTED_RE, res):
+            return "unsupported"
         return "dead"
     failed = _count_both(FAILED_DL_RE, res)
     dl_404_errs = _count_both(DL_404_ERR_RE, res)
@@ -1318,11 +1497,16 @@ def log_failure(msg: str) -> None:
             f.write(f"[{ts}] {clean}\n")
 
 
-def try_archive_fallback(url: str, counters: Dict[str, int]) -> Optional[bool]:
+def try_archive_fallback(url: str, counters: Dict[str, int]):
+    """True recovered, False confirmed miss, "blocked"/"transient"
+    when the archive could not be checked (rate-limit, timeout,
+    network error - retry next cycle, never terminal-mark), None
+    when interrupted / disk-full."""
     arch_urls = archive_urls_for(url)
     if not arch_urls:
         return False
     cprint("  [404] Thread dead on 4chan, trying archive fallback...", "yellow")
+    transient = False
     for arch_url in arch_urls:
         wait_if_paused()
         if stop_event.is_set():
@@ -1334,24 +1518,39 @@ def try_archive_fallback(url: str, counters: Dict[str, int]) -> Optional[bool]:
         if _search_both(DISK_FULL_RE, res):
             log_failure(f"DISK FULL (archive): {url}")
             cprint("  [FATAL] Disk full during archive fallback - stopping", "red")
+            globals()["FATAL_STOP"] = True
             stop_event.set()
             return None
         if res.timed_out:
+            transient = True
             continue
         kind = classify(res)
-        if kind == "blocked":
-            # Rate-limited: don't hammer the remaining archives.
-            cprint("  [ARCHIVE BLOCKED] Rate-limited, skipping other archives", "yellow")
-            break
         new_files, skipped_files = count_downloaded_files(res.out)
         # "Recovered" requires actual files: an archive returning
-        # exit 0 with empty/log-only output recovered nothing.
-        if kind in ("ok", "partial") and new_files + skipped_files > 0:
+        # exit 0 with empty/log-only output recovered nothing. Files
+        # on disk count even if the run then hit an error/block.
+        if new_files + skipped_files > 0:
             cprint("  [ARCHIVE OK] Recovered from archive", "green")
             log_failure(f"404 ARCHIVED ({arch_url}): {url}")
             counters.setdefault("CYCLE_ARCHIVED", 0)
             counters["CYCLE_ARCHIVED"] += 1
             return True
+        if kind == "blocked":
+            # Rate-limited: don't hammer the remaining archives, and
+            # don't terminal-mark the thread - the archive was never
+            # actually checked, so retry on a later cycle.
+            cprint("  [ARCHIVE BLOCKED] Rate-limited, skipping other archives", "yellow")
+            return "blocked"
+        if kind == "error":
+            # Network/other failure: not a confirmed miss, so the
+            # thread stays retryable. ("partial"/"ok" with no files
+            # means the archive answered but held nothing usable -
+            # a genuine miss.)
+            transient = True
+    if transient:
+        cprint("  [ARCHIVE RETRY] Archive check failed transiently; "
+               "will retry next cycle", "yellow")
+        return "transient"
     cprint("  [ARCHIVE MISS] Not found in any archive", "yellow")
     return False
 
@@ -1390,8 +1589,14 @@ def process_thread(
         counters["CYCLE_SKIPPED"] += 1
         return True
     dead_confirmed = False
-    for attempt in range(CFG.max_retries + 1):
-        if attempt > 0:
+    # The 404 confirmation recheck gets its own extra attempt: it
+    # must not consume a retry, or a 404 landing on the final retry
+    # (or with --retries 0) would be silently dropped / unconfirmed.
+    max_attempts = CFG.max_retries + 1
+    attempt = 0
+    skip_retry_sleep = False
+    while attempt < max_attempts:
+        if attempt > 0 and not skip_retry_sleep:
             cprint(f"  [RETRY {attempt}/{CFG.max_retries}] {CFG.retry_sleep}s...", "yellow")
             if interruptible_sleep(jittered(CFG.retry_sleep)):
                 return False
@@ -1414,6 +1619,7 @@ def process_thread(
             cprint("  [FATAL] Disk full - stopping so downloads are not "
                    "repeatedly retried against a full drive", "red")
             counters["CYCLE_FAILED"] += 1
+            globals()["FATAL_STOP"] = True
             stop_event.set()
             return False
         kind = classify(res)
@@ -1441,10 +1647,13 @@ def process_thread(
             print()
             counters["CYCLE_UNSUPPORTED"] += 1
             return True
-        if kind == "dead" and not dead_confirmed and CFG.max_retries > 0:
+        if kind == "dead" and not dead_confirmed:
             # One transient 404 must not skip a live thread forever:
             # confirm once before archive fallback / terminal marking.
             dead_confirmed = True
+            max_attempts += 1
+            skip_retry_sleep = True
+            attempt += 1
             cprint("  [404?] Confirming thread is really gone...", "yellow")
             if interruptible_sleep(jittered(CFG.retry_sleep)):
                 return False
@@ -1458,6 +1667,21 @@ def process_thread(
                 archived = try_archive_fallback(url, counters)
                 if archived is None:
                     return False
+                if archived in ("blocked", "transient"):
+                    # Dead on 4chan but the archive could not be
+                    # checked: keep the thread retryable instead of
+                    # terminal-marking it on a transient failure.
+                    log_failure(f"404 (archive {archived}): {url}")
+                    record("blocked" if archived == "blocked" else "error",
+                           error=f"archive {archived}; will retry")
+                    print()
+                    if archived == "blocked":
+                        counters["CYCLE_BLOCKED"] += 1
+                        if has_more_work:
+                            return not interruptible_sleep(CFG.blocked_sleep)
+                    else:
+                        counters["CYCLE_FAILED"] += 1
+                    return True
                 if not archived:
                     log_failure(f"404 (archive miss): {url}")
             else:
@@ -1486,7 +1710,7 @@ def process_thread(
             cprint(f"  [BLOCKED] Rate-limited, pausing {wait_str}", "red")
             print()
             return not interruptible_sleep(wait)
-        if attempt == CFG.max_retries:
+        if attempt >= max_attempts - 1:
             detail = last_error_line(combined_output(res))
             log_failure(f"FAILED max retries: {url}" + (f" | {detail}" if detail else ""))
             record("error", error=detail or "failed after retries")
@@ -1494,6 +1718,8 @@ def process_thread(
             print()
             counters["CYCLE_FAILED"] += 1
             return True
+        skip_retry_sleep = False
+        attempt += 1
     return True
 
 
@@ -1526,8 +1752,14 @@ def instance_lock(directory: Path) -> Iterator[bool]:
     handle = None
     locked = False
     try:
-        directory.mkdir(parents=True, exist_ok=True)
-        handle = lock_path.open("a+b")
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            handle = lock_path.open("a+b")
+        except OSError:
+            # Unwritable folder / lock path is a directory: report
+            # "not acquired" instead of crashing the caller.
+            yield False
+            return
         try:
             if os.name == "nt":
                 import msvcrt
@@ -1650,6 +1882,14 @@ def run_self_test() -> int:
             classify(RunResult(0, out="./gallery-dl/4chan/g/1/1700004041404.jpg\n./x/1429403.png\n")) == "ok",
         ),
         ("thread 404", classify(RunResult(4, err=dead_err)) == "dead"),
+        (
+            "media-file 404 under any log category is not dead",
+            classify(RunResult(4, err="[http][error] HttpError: '404 Not Found' for 'https://i.4cdn.org/g/9.jpg'\n[download][error] Failed to download 9.jpg\n")) != "dead",
+        ),
+        (
+            "files downloaded veto dead marking",
+            classify(RunResult(4, out="./gallery-dl/4chan/g/2/1.jpg\n", err=dead_err)) == "partial",
+        ),
         ("429", classify(RunResult(4, err="[4chan][error] HttpError: '429 Too Many Requests' for 'u'")) == "blocked"),
         (
             "downloader 429 failure is blocked",
@@ -1890,6 +2130,13 @@ def _standalone_action(args: argparse.Namespace) -> Optional[int]:
             return 1
         normal, priority = queues
         if args.dry_run:
+            if is_runtime_path(args.export_queue):
+                cprint(
+                    "[FATAL] Refusing to overwrite the monitor's own "
+                    f"file: {args.export_queue}",
+                    "red",
+                )
+                return 1
             cprint(
                 f"[DRY-RUN] Export would write {len(priority)} priority + "
                 f"{len(normal)} normal threads -> {args.export_queue}; "
@@ -1926,12 +2173,18 @@ def _standalone_action(args: argparse.Namespace) -> Optional[int]:
                 "yellow",
             )
             return 0
+        if _read_both_queues() is None:
+            cprint("[FATAL] A queue file is unreadable right now", "red")
+            return 1
         removed = prune_dead_threads()
+        if removed < 0:
+            cprint("[FATAL] Prune did not complete; see warning above", "red")
+            return 1
         print(f"[PRUNE] Removed {removed} dead/archived/unsupported thread(s)")
         return 0
     if args.import_queue is not None:
         try:
-            in_priority, in_normal, invalid = import_queue_file_split(
+            in_priority, in_normal, invalid, truncated = import_queue_file_split(
                 args.import_queue
             )
         except (OSError, ValueError) as error:
@@ -1961,6 +2214,8 @@ def _standalone_action(args: argparse.Namespace) -> Optional[int]:
             notes += f", {invalid} invalid line(s) skipped"
         if overflow:
             notes += f", {overflow} skipped (queue full)"
+        if truncated:
+            notes += f", {truncated} over the {MAX_QUEUE_URLS} import cap"
         if args.dry_run:
             cprint(
                 f"[DRY-RUN] Import would add {len(added)} thread(s)"
@@ -1968,19 +2223,31 @@ def _standalone_action(args: argparse.Namespace) -> Optional[int]:
                 "yellow",
             )
             return 0
-        if added_priority and not safe_write(
-            CFG.priority_box,
-            "\n".join(priority + added_priority) + "\n",
-        ):
-            return 1
-        if added_normal and not safe_write(
-            CFG.list_file, "\n".join(normal + added_normal) + "\n"
-        ):
-            return 1
-        if added:
-            status = load_thread_status()
-            if clear_terminal_status(status, added):
-                save_thread_status(status)
+        # Re-importing a queued-but-dead thread is user intent to
+        # recheck it, same as re-adding a removed one: clear marks
+        # for duplicates too. Clear after each successful queue
+        # write so a partial failure can't strand a dead mark on a
+        # thread that did get queued.
+        def clear_marks(urls) -> None:
+            if urls:
+                status = load_thread_status()
+                if clear_terminal_status(status, urls):
+                    save_thread_status(status)
+
+        clear_marks(duplicates)
+        if added_priority:
+            if not safe_write(
+                CFG.priority_box,
+                "\n".join(priority + added_priority) + "\n",
+            ):
+                return 1
+            clear_marks(added_priority)
+        if added_normal:
+            if not safe_write(
+                CFG.list_file, "\n".join(normal + added_normal) + "\n"
+            ):
+                return 1
+            clear_marks(added_normal)
         print(f"[IMPORT] Added {len(added)} thread(s){notes}")
         return 0
     return None
@@ -1988,12 +2255,12 @@ def _standalone_action(args: argparse.Namespace) -> Optional[int]:
 
 def main(argv: Optional[List[str]] = None, working_directory: Optional[Path] = None) -> int:
     """Entry point. Returns a process exit code (GUI calls this in-process)."""
-    global CFG, stop_file, QUIET
+    global CFG, stop_file, QUIET, DRY_RUN, FATAL_STOP
     args = build_parser().parse_args(argv)
     QUIET = bool(args.quiet)
+    DRY_RUN = bool(args.dry_run)
+    FATAL_STOP = False
 
-    if args.self_test:
-        return run_self_test()
     standalone_flags = [
         name
         for name, active in (
@@ -2008,6 +2275,12 @@ def main(argv: Optional[List[str]] = None, working_directory: Optional[Path] = N
         build_parser().error(
             "choose only one of " + ", ".join(standalone_flags)
         )
+    if args.self_test:
+        if standalone_flags or args.summary_file is not None or args.loops is not None:
+            build_parser().error(
+                "--self-test cannot be combined with other actions"
+            )
+        return run_self_test()
     if standalone_flags and args.summary_file is not None:
         build_parser().error(
             "--summary-file only applies to a monitoring run, not "
@@ -2120,6 +2393,12 @@ def _run_monitor(args: argparse.Namespace) -> int:
             return 130
         print()
         clear_screen()
+    if args.dry_run and max_loops == 0:
+        # A dry run rests 0s between cycles, so "forever" would spin
+        # preview cycles at full speed. Preview one cycle instead.
+        cprint("[DRY-RUN] Previewing one cycle (0 = forever does not "
+               "apply to dry-run)", "yellow")
+        max_loops = 1
 
     totals = load_stats()
     totals["TOTAL_SESSIONS"] += 1
@@ -2384,10 +2663,12 @@ def _run_monitor(args: argparse.Namespace) -> int:
     cprint(f"  Unsupported : {totals['TOTAL_UNSUPPORTED']}", "yellow")
     cprint("=" * 79, "cyan")
     print()
-    if CFG.notify and not args.dry_run:
+    if CFG.notify and not args.dry_run and not stop_event.is_set():
         notify_completion()
     if sys.stdin is not None and sys.stdin.isatty() and not args.no_pause and not stop_event.is_set():
         press_any_key_to_exit()
+    if FATAL_STOP:
+        return 1
     return 130 if stop_event.is_set() else 0
 
 

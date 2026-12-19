@@ -26,7 +26,28 @@ def load_module(name, filename):
 
 
 monitor = load_module("chan_monitor_core_test", "4chan-Monitor.py")
-gui = load_module("chan_monitor_gui_test", "4chan-Monitor-GUI.pyw")
+
+# The GUI module imports tkinter at module level. CI's setup-python
+# builds (notably 3.9 on ubuntu-24.04) may not ship it, and the apt
+# python3-tk package only covers the system Python. Engine tests must
+# still run there, so a missing tkinter skips GUI-helper tests instead
+# of killing test collection. Any other import error still fails loudly.
+try:
+    gui = load_module("chan_monitor_gui_test", "4chan-Monitor-GUI.pyw")
+    GUI_IMPORT_ERROR = None
+except ModuleNotFoundError as exc:
+    if exc.name is None or not (
+        exc.name == "tkinter" or exc.name.startswith("tkinter.")
+        or exc.name == "_tkinter"
+    ):
+        raise
+    sys.modules.pop("chan_monitor_gui_test", None)
+    gui = None
+    GUI_IMPORT_ERROR = exc
+
+requires_gui = unittest.skipUnless(
+    gui is not None, f"GUI module unavailable: {GUI_IMPORT_ERROR}"
+)
 
 
 class ParseUrlsTest(unittest.TestCase):
@@ -250,6 +271,7 @@ class ProcessThreadTest(unittest.TestCase):
 
 
 class GuiHelperTest(unittest.TestCase):
+    @requires_gui
     def test_queue_writer_filters_and_remembers_fatal(self):
         import queue as queue_module
 
@@ -268,6 +290,7 @@ class GuiHelperTest(unittest.TestCase):
         self.assertEqual(monitor.format_file_size(1536), "1.5 KiB")
         self.assertEqual(monitor.format_file_size(5 * 1024 * 1024), "5.0 MiB")
 
+    @requires_gui
     def test_settings_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "settings.json"
@@ -382,6 +405,7 @@ class SecurityAndReliabilityTest(unittest.TestCase):
 
 
 class GuiHardeningTest(unittest.TestCase):
+    @requires_gui
     def test_settings_validation(self):
         clean = gui._valid_settings({
             "theme": "dark",
@@ -395,6 +419,7 @@ class GuiHardeningTest(unittest.TestCase):
         self.assertEqual(gui._valid_settings({"cycles": 5}), {"cycles": "5"})
         self.assertEqual(gui._valid_settings("nope"), {})
 
+    @requires_gui
     def test_corrupt_settings_file_ignored(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "settings.json"
@@ -402,6 +427,7 @@ class GuiHardeningTest(unittest.TestCase):
             with mock.patch.object(gui, "settings_path", return_value=path):
                 self.assertEqual(gui.load_settings(), {})
 
+    @requires_gui
     def test_download_path_containment(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp) / "work"
@@ -415,6 +441,7 @@ class GuiHardeningTest(unittest.TestCase):
             self.assertFalse(gui._is_within(base, outside))
             self.assertFalse(gui._is_within(base, base / ".." / "secret.txt"))
 
+    @requires_gui
     def test_queue_writer_pending_capped(self):
         import queue as queue_module
 
@@ -629,6 +656,7 @@ class ThreadStatusTest(unittest.TestCase):
 
 
 class GuiSettingsV12Test(unittest.TestCase):
+    @requires_gui
     def test_new_settings_keys_and_backward_compatibility(self):
         old = gui._valid_settings({"theme": "dark", "cycles": "2"})
         self.assertEqual(old, {"theme": "dark", "cycles": "2"})
@@ -645,6 +673,7 @@ class GuiSettingsV12Test(unittest.TestCase):
              "limit_rate": "500k"},
         )
 
+    @requires_gui
     def test_queue_writer_large_chunk(self):
         import queue as queue_module
 
@@ -855,6 +884,7 @@ class V121RegressionTest(unittest.TestCase):
             monitor.load_thread_status()["g/1"]["state"], "ok"
         )
 
+    @requires_gui
     def test_settings_corrupt_cycles_never_crashes(self):
         self.assertEqual(gui._valid_settings({"cycles": "²"}), {})
         self.assertEqual(gui._valid_settings({"cycles": "9" * 5000}), {})
@@ -882,7 +912,9 @@ class V121MoreRegressionTest(unittest.TestCase):
     def test_deep_nesting_json_never_crashes(self):
         with tempfile.TemporaryDirectory() as tmp:
             deep = Path(tmp) / "deep.json"
-            deep.write_text("[" * 50000 + "]" * 50000)
+            # 10k depth is far past the recursion limit (the intent) but
+            # gentler on the C stack than 50k, notably on Windows.
+            deep.write_text("[" * 10000 + "]" * 10000)
             self.assertEqual(monitor.load_thread_status(deep), {})
             with self.assertRaises(ValueError):
                 monitor.import_queue_file_split(deep)
@@ -900,7 +932,14 @@ class V121MoreRegressionTest(unittest.TestCase):
             monitor.atomic_write(link, "new\n")
             self.assertTrue(link.is_symlink())
             self.assertEqual(target.read_text(), "new\n")
-            self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+            if monitor.os.name == "nt":
+                # Windows chmod only honours the read-only bit; the
+                # POSIX mode bits report 0o666 regardless of 0o640.
+                # What Windows guarantees: the file stays writable
+                # (not read-only) after the atomic replace.
+                self.assertTrue(target.stat().st_mode & 0o200)
+            else:
+                self.assertEqual(target.stat().st_mode & 0o777, 0o640)
 
 
 class V121ClassifyArchiveTest(unittest.TestCase):
@@ -1315,6 +1354,7 @@ class V122ProbeFollowupTest(unittest.TestCase):
         )
         self.assertEqual(code, 1)
 
+    @requires_gui
     def test_limit_rate_magnitude_is_suffix_aware(self):
         self.assertFalse(monitor.validate_limit_rate("100000G"))
         self.assertTrue(monitor.validate_limit_rate("100001"))

@@ -28,7 +28,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 
 
 @dataclass(frozen=True)

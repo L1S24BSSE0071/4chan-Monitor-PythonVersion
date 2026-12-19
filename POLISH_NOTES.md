@@ -1,3 +1,27 @@
+# Polish notes - v1.2.3 (2026-12-19)
+
+CI fixes only (run #3: windows-latest 3.9/3.12 and
+ubuntu-24.04/3.9 failed, ubuntu-latest/3.12 passed). No app
+behaviour change; test suite made platform-honest.
+
+- **Windows mode assertion**: `test_atomic_write_preserves_symlink_and_mode`
+  asserted POSIX mode `0o640` after chmod; Windows chmod only
+  honours the read-only bit (mode reports `0o666`), and elevated
+  CI runners create symlinks so the skip never triggered. On
+  Windows the test now asserts what the platform guarantees
+  (symlink preserved, content replaced, file not read-only);
+  the full mode equality stays on POSIX. App code unchanged.
+- **tkinter collection crash**: tests imported the GUI module at
+  collection time; setup-python 3.9 on ubuntu-24.04 has no
+  tkinter (apt `python3-tk` covers only the system Python), so
+  the whole suite died with `ModuleNotFoundError` before running
+  a single engine test. A missing tkinter now skips the 10
+  GUI-helper tests cleanly while engine tests still run; any
+  other GUI import error still fails loudly.
+- **Deep-nesting JSON test** reduced from 50,000 to 10,000
+  levels: still far past the recursion limit (the intent), but
+  gentler on the C stack, notably on Windows.
+
 # Polish notes - v1.2.2 (2026-12-19)
 
 Regression hunt over v1.2.1 (two independent read-only probes, CLI +

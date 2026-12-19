@@ -28,7 +28,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
-VERSION = "1.2.4"
+VERSION = "1.2.5"
 
 
 @dataclass(frozen=True)
@@ -923,14 +923,18 @@ def is_runtime_path(path: Path, directory: Optional[Path] = None) -> bool:
         resolved = path.resolve()
     except (OSError, RuntimeError):  # RuntimeError: symlink loop
         return False
+    # Plain names, not Path objects: constructing Path() picks the
+    # flavour from os.name, which tests mock to "nt" on POSIX --
+    # Python 3.9 then raises NotImplementedError for WindowsPath.
     names = (
-        CFG.list_file, CFG.priority_box, CFG.new_box, CFG.pause_file,
-        CFG.stats_file, CFG.fail_log, CFG.status_file, CFG.log_file,
-        Path("stop_4chan.txt"), Path("monitor_4chan.lock"),
+        CFG.list_file.name, CFG.priority_box.name, CFG.new_box.name,
+        CFG.pause_file.name, CFG.stats_file.name, CFG.fail_log.name,
+        CFG.status_file.name, CFG.log_file.name,
+        "stop_4chan.txt", "monitor_4chan.lock",
     )
-    for item in names:
+    for name in names:
         try:
-            candidate = (base / item.name).resolve()
+            candidate = (base / name).resolve()
         except (OSError, RuntimeError):
             continue
         if resolved == candidate:

@@ -1,3 +1,19 @@
+# Polish notes - v1.2.5 (2026-12-19)
+
+CI fix only (run #5 log supplied by Zohaib). No app behaviour
+change.
+
+- **WindowsPath instantiation on POSIX Python 3.9**: the sole
+  ubuntu-24.04/3.9 failure was
+  `test_runtime_path_windows_case_insensitive`, which mocks
+  `os.name` to "nt"; `is_runtime_path` then constructed
+  `Path("stop_4chan.txt")`, and Python 3.9 pathlib raises
+  `NotImplementedError: cannot instantiate 'WindowsPath' on your
+  system` (3.12 tolerates it, which is why only the 3.9 Linux job
+  failed; tkinter was present and GUI tests ran). Runtime-file
+  names are now plain strings joined onto the base path, so no
+  Path flavour is constructed inside the function.
+
 # Polish notes - v1.2.4 (2026-12-19)
 
 CI fix only (run #4: both Windows jobs and ubuntu-latest/3.12

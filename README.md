@@ -1,6 +1,6 @@
 # 4chan Thread Monitor
 
-[![CI](https://github.com/L1S24BSSE0071/4chan-Monitor-PythonVersion/actions/workflows/ci.yml/badge.svg)](https://github.com/L1S24BSSE0071/4chan-Monitor-PythonVersion/actions/workflows/ci.yml)
+[![CI](https://github.com/L1S24BSSE0071/4chan-monitor-python-version/actions/workflows/ci.yml/badge.svg)](https://github.com/L1S24BSSE0071/4chan-monitor-python-version/actions/workflows/ci.yml)
 ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
@@ -39,8 +39,8 @@ The script itself uses only the Python standard library.
 ## Installation
 
 ```bash
-git clone https://github.com/L1S24BSSE0071/4chan-Monitor-PythonVersion.git
-cd 4chan-Monitor-PythonVersion
+git clone https://github.com/L1S24BSSE0071/4chan-monitor-python-version.git
+cd 4chan-monitor-python-version
 pip install -r requirements.txt
 ```
 

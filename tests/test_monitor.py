@@ -208,6 +208,7 @@ class ProcessThreadTest(unittest.TestCase):
         counters, dead = self.counters(), []
         result = monitor.RunResult(4, err="[4chan][error] HttpError: '404 Not Found'")
         with mock.patch.object(monitor, "run_gallery_dl", return_value=result), \
+                mock.patch.object(monitor, "interruptible_sleep", return_value=False), \
                 mock.patch.object(monitor, "wait_if_paused"), \
                 mock.patch.object(monitor, "log_failure"):
             monitor.process_thread(
@@ -438,6 +439,7 @@ class ThreadStatusTest(unittest.TestCase):
             auto_remove_dead=False,
             jitter_seconds=0.0,
             limit_rate="",
+            retry_sleep=0,
         )
         monitor.stop_event.clear()
 
@@ -516,8 +518,9 @@ class ThreadStatusTest(unittest.TestCase):
         }
         code, calls = self._run_main_with_fake_gallery(results, ["--no-archive"])
         self.assertEqual(code, 0)
-        # Dead thread checked once, then skipped in cycle 2; kept in queue.
-        self.assertEqual(calls.count(dead_url), 1)
+        # Dead thread confirmed once (transient-404 guard), then
+        # skipped in cycle 2; kept in queue.
+        self.assertEqual(calls.count(dead_url), 2)
         self.assertEqual(calls.count(ok_url), 2)
         self.assertIn(dead_url, monitor.read_urls(monitor.CFG.list_file))
         status = monitor.load_thread_status()
@@ -648,3 +651,307 @@ class GuiSettingsV12Test(unittest.TestCase):
         writer.write("".join(f"[OK] thread {i}\n" for i in range(5000)))
         self.assertEqual(events.qsize(), 5000)
         self.assertEqual(writer.pending, "")
+
+
+class V121RegressionTest(unittest.TestCase):
+    """Adversarial-pass fixes: each test pins a confirmed v1.2.0 bug."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.old_cfg = monitor.CFG
+        monitor.CFG = replace(
+            monitor.CFG,
+            list_file=self.dir / "threads_4chan.txt",
+            log_file=self.dir / "log_4chan.txt",
+            new_box=self.dir / "new_4chan.txt",
+            priority_box=self.dir / "priority_4chan.txt",
+            pause_file=self.dir / "pause_4chan.txt",
+            stats_file=self.dir / "stats_4chan.txt",
+            fail_log=self.dir / "failures_4chan.txt",
+            status_file=self.dir / "thread_status_4chan.json",
+            auto_remove_dead=False,
+            jitter_seconds=0.0,
+            limit_rate="",
+            retry_sleep=0,
+        )
+        monitor.stop_event.clear()
+
+    def tearDown(self):
+        monitor.CFG = self.old_cfg
+        monitor.stop_event.clear()
+        self.tmp.cleanup()
+
+    def test_classify_precedence_never_false_dead(self):
+        dead = "[4chan][error] HttpError: '404 Not Found' for 'u'\n"
+        blocked = "[4chan][error] HttpError: '429 Too Many Requests'\n"
+        unsupported = "[gallery-dl][error] Unsupported URL 'x'\n"
+        # Exit 0 wins over error text (recovered warnings).
+        self.assertEqual(monitor.classify(monitor.RunResult(0, err=dead)), "ok")
+        self.assertEqual(
+            monitor.classify(monitor.RunResult(0, err=unsupported)), "ok"
+        )
+        # Transient block wins over terminal signals in same output.
+        self.assertEqual(
+            monitor.classify(monitor.RunResult(4, err=blocked + dead)),
+            "blocked",
+        )
+        self.assertEqual(
+            monitor.classify(monitor.RunResult(4, err=blocked + unsupported)),
+            "blocked",
+        )
+        # Downloaded paths containing log-like text are not log lines.
+        trap = "./x/[4chan][error] HttpError: '404 Not Found'.jpg\n"
+        self.assertEqual(monitor.classify(monitor.RunResult(0, out=trap)), "ok")
+        trap2 = "./x/[gallery-dl][error] Unsupported URL.jpg\n"
+        self.assertEqual(
+            monitor.classify(monitor.RunResult(4, out=trap2)), "error"
+        )
+
+    def test_dry_run_standalone_actions_modify_nothing(self):
+        monitor.CFG.list_file.write_text(
+            "https://boards.4chan.org/g/thread/1\n"
+            "https://boards.4chan.org/g/thread/2\n"
+        )
+        status = {}
+        monitor.record_thread_result(
+            status, "https://boards.4chan.org/g/thread/1", "dead"
+        )
+        monitor.save_thread_status(status)
+        before = {p.name: p.read_bytes() for p in self.dir.iterdir()}
+        for argv in (
+            ["--dry-run", "--prune-dead"],
+            ["--dry-run", "--export-queue", str(self.dir / "out.json")],
+        ):
+            code = monitor.main(argv, working_directory=self.dir)
+            self.assertEqual(code, 0, argv)
+        after = {p.name: p.read_bytes() for p in self.dir.iterdir()}
+        self.assertEqual(before, after)
+
+    def test_conflicting_standalone_flags_rejected(self):
+        with self.assertRaises(SystemExit) as ctx:
+            monitor.main(
+                ["--status", "--prune-dead"], working_directory=self.dir
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        with self.assertRaises(SystemExit):
+            monitor.main(
+                ["--status", "--summary-file", str(self.dir / "s.txt")],
+                working_directory=self.dir,
+            )
+
+    def test_import_keeps_priority_split_and_reports_invalid(self):
+        src = self.dir / "queue.json"
+        src.write_text(
+            '{"priority": ["https://boards.4chan.org/a/thread/7"],'
+            ' "normal": ["https://boards.4chan.org/g/thread/8",'
+            ' "https://example.com/g/thread/9", 42]}'
+        )
+        code = monitor.main(
+            ["--import-queue", str(src), "--quiet"],
+            working_directory=self.dir,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            monitor.read_urls(monitor.CFG.priority_box),
+            ["https://boards.4chan.org/a/thread/7"],
+        )
+        self.assertEqual(
+            monitor.read_urls(monitor.CFG.list_file),
+            ["https://boards.4chan.org/g/thread/8"],
+        )
+        bad = self.dir / "bad.json"
+        bad.write_text('{"priority": "https://boards.4chan.org/a/thread/7"}')
+        with self.assertRaises(ValueError):
+            monitor.import_queue_file_split(bad)
+
+    def test_multi_url_line_and_strict_numbers(self):
+        self.assertEqual(
+            monitor.parse_urls(
+                "https://boards.4chan.org/g/thread/1 "
+                "https://boards.4chan.org/a/thread/2 # note "
+                "https://boards.4chan.org/v/thread/3"
+            ),
+            [
+                "https://boards.4chan.org/g/thread/1",
+                "https://boards.4chan.org/a/thread/2",
+            ],
+        )
+        for bad in ("1_0", "+5", "٥", "100001", "9" * 5000):
+            self.assertIsNone(monitor.parse_loop_count(bad), bad)
+        self.assertEqual(monitor.parse_loop_count(" 10 "), 10)
+        for bad_rate in ("0", "0k", "0.0M", "٥٠٠k", "999999999G"):
+            self.assertFalse(monitor.validate_limit_rate(bad_rate), bad_rate)
+
+    def test_prune_keeps_marks_when_queue_unreadable(self):
+        monitor.CFG.list_file.write_text(
+            "https://boards.4chan.org/g/thread/1\n" + "x" * (6 * 1024 * 1024)
+        )
+        status = {}
+        monitor.record_thread_result(
+            status, "https://boards.4chan.org/g/thread/1", "dead"
+        )
+        monitor.save_thread_status(status)
+        self.assertEqual(monitor.prune_dead_threads(self.dir), 0)
+        self.assertIn("g/1", monitor.load_thread_status())
+
+    def test_status_entry_validation_and_table_dead_count(self):
+        monitor.CFG.status_file.write_text(
+            '{"g/1": {"url": "https://boards.4channel.org/g/thread/1/slug",'
+            ' "state": "ok", "last_checked": "0123456789ABCDEFGHIJ",'
+            ' "last_new": 3},'
+            ' "g/9": {"url": "https://boards.4chan.org/g/thread/9",'
+            ' "state": "dead", "last_checked": "2999-01-01 00:00:00"}}'
+        )
+        loaded = monitor.load_thread_status()
+        self.assertEqual(
+            loaded["g/1"]["url"], "https://boards.4chan.org/g/thread/1"
+        )
+        self.assertEqual(loaded["g/1"]["last_checked"], "")
+        self.assertEqual(loaded["g/9"]["last_checked"], "")
+        self.assertEqual(monitor.status_suffix(loaded["g/1"]), "ok, 3 new")
+        table = monitor.format_status_table(
+            ["https://boards.4chan.org/g/thread/1"], [], loaded
+        )
+        self.assertIn("1 queued, 0 marked dead", table)
+
+    def test_export_refuses_runtime_files(self):
+        with self.assertRaises(OSError):
+            monitor.export_queue_file(
+                monitor.CFG.list_file,
+                ["https://boards.4chan.org/g/thread/1"],
+                [],
+            )
+
+    def test_readded_dead_thread_rechecked_via_dropbox(self):
+        dead_url = "https://boards.4chan.org/g/thread/1"
+        status = {}
+        monitor.record_thread_result(status, dead_url, "dead")
+        monitor.save_thread_status(status)
+        monitor.CFG.new_box.write_text(dead_url + "\n")
+        calls = []
+
+        def fake_run(url):
+            calls.append(url)
+            return monitor.RunResult(0, out="./gallery-dl/a.jpg\n")
+
+        with mock.patch.object(
+            monitor, "check_gallery_dl", return_value="1.0"
+        ), mock.patch.object(
+            monitor, "run_gallery_dl", side_effect=fake_run
+        ), mock.patch.object(
+            monitor, "interruptible_sleep", return_value=False
+        ):
+            code = monitor.main(
+                ["--loops", "1", "--no-clear", "--no-pause",
+                 "--no-update-check", "--quiet"],
+                working_directory=self.dir,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [dead_url])
+        self.assertEqual(
+            monitor.load_thread_status()["g/1"]["state"], "ok"
+        )
+
+    def test_settings_corrupt_cycles_never_crashes(self):
+        self.assertEqual(gui._valid_settings({"cycles": "²"}), {})
+        self.assertEqual(gui._valid_settings({"cycles": "9" * 5000}), {})
+        self.assertEqual(
+            gui._valid_settings({"cycles": "007"}), {"cycles": "7"}
+        )
+        self.assertEqual(gui._valid_settings({"limit_rate": "500KB"}), {})
+        self.assertEqual(gui._valid_settings({"limit_rate": "0"}), {})
+        self.assertEqual(
+            gui._valid_settings({"limit_rate": "500k"}),
+            {"limit_rate": "500k"},
+        )
+
+
+class V121MoreRegressionTest(unittest.TestCase):
+    def test_leading_zero_thread_ids_dedupe(self):
+        self.assertEqual(
+            monitor.parse_urls(
+                "https://boards.4chan.org/g/thread/000123\n"
+                "https://boards.4chan.org/g/thread/123"
+            ),
+            ["https://boards.4chan.org/g/thread/123"],
+        )
+
+    def test_deep_nesting_json_never_crashes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            deep = Path(tmp) / "deep.json"
+            deep.write_text("[" * 50000 + "]" * 50000)
+            self.assertEqual(monitor.load_thread_status(deep), {})
+            with self.assertRaises(ValueError):
+                monitor.import_queue_file_split(deep)
+
+    def test_atomic_write_preserves_symlink_and_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target.txt"
+            target.write_text("old\n")
+            target.chmod(0o640)
+            link = Path(tmp) / "link.txt"
+            try:
+                link.symlink_to(target)
+            except OSError:
+                self.skipTest("symlinks unavailable")
+            monitor.atomic_write(link, "new\n")
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(target.read_text(), "new\n")
+            self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+
+
+class V121ClassifyArchiveTest(unittest.TestCase):
+    def test_blocked_image_in_downloaded_thread_is_partial(self):
+        res = monitor.RunResult(
+            4,
+            out="./gallery-dl/a.jpg\n./gallery-dl/b.jpg\n",
+            err="[downloader.http][warning] '403 Forbidden' for 'u'\n"
+            "[download][error] Failed to download c.jpg\n",
+        )
+        self.assertEqual(monitor.classify(res), "partial")
+        # Extractor-level block still blocks even with files present.
+        res2 = monitor.RunResult(
+            4,
+            out="./gallery-dl/a.jpg\n",
+            err="[4chan][error] ChallengeError: cloudflare\n",
+        )
+        self.assertEqual(monitor.classify(res2), "blocked")
+        # Recovered 429 warning + timeout failure = error, not blocked.
+        res3 = monitor.RunResult(
+            4,
+            err="[downloader.http][warning] '429 Too Many Requests' (1/5)\n"
+            "[downloader.http][warning] ReadTimeoutError: timed out\n"
+            "[download][error] Failed to download a.jpg\n",
+        )
+        self.assertEqual(monitor.classify(res3), "error")
+
+    def test_archive_success_requires_files(self):
+        counters = {}
+        empty = monitor.RunResult(0, out="[desuarchive][info] nothing\n")
+        with mock.patch.object(monitor, "run_gallery_dl", return_value=empty), \
+                mock.patch.object(monitor, "wait_if_paused"), \
+                mock.patch.object(monitor, "log_failure"):
+            self.assertFalse(
+                monitor.try_archive_fallback(
+                    "https://boards.4chan.org/g/thread/1", counters
+                )
+            )
+        self.assertNotIn("CYCLE_ARCHIVED", counters)
+
+    def test_transient_404_confirmed_before_terminal(self):
+        counters, dead, status = {}, [], {}
+        results = [
+            monitor.RunResult(4, err="[4chan][error] HttpError: '404 Not Found'"),
+            monitor.RunResult(0, out="./gallery-dl/a.jpg\n"),
+        ]
+        with mock.patch.object(monitor, "run_gallery_dl", side_effect=results), \
+                mock.patch.object(monitor, "interruptible_sleep", return_value=False), \
+                mock.patch.object(monitor, "wait_if_paused"), \
+                mock.patch.object(monitor, "log_failure"):
+            monitor.process_thread(
+                "https://boards.4chan.org/g/thread/1", "NORMAL", False,
+                counters, dead, 0, use_archive=False, status=status,
+            )
+        self.assertEqual(dead, [])
+        self.assertEqual(status["g/1"]["state"], "ok")

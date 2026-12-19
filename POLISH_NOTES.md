@@ -1,3 +1,103 @@
+# Polish notes - v1.2.1 (2026-12-19)
+
+Adversarial bug-hunt pass over v1.2.0 (two independent read-only
+hunts, CLI + GUI, every finding reproduced before fixing). Stdlib
+only; settings/queue/status formats unchanged and backward
+compatible; auto-deletion and notifications still default off.
+
+## High
+- **Corrupt settings could crash the GUI at startup.** A hand-edited
+  `cycles` value like "\u00b2" (isdigit() is true, int() raises) or a
+  multi-thousand-digit string killed `load_settings`; the same value
+  typed in the GUI crashed the theme toggle. Settings validation is
+  now strict ASCII with length caps, and never raises.
+- **`--dry-run --prune-dead` actually pruned.** Dry-run now previews
+  prune/import/export and writes nothing (hash-verified, including
+  the status file); conflicting standalone flags are rejected
+  (exit 2) instead of silently taking precedence.
+
+## Medium
+- **False dead-marking paths closed.** Classification precedence is
+  now: exit code 0 wins over error text; a 429/403/Cloudflare block
+  (transient) wins over 404/unsupported in the same output; log
+  patterns are anchored to line starts so a downloaded path
+  containing bracketed text can't look like an error log line. A
+  404 is confirmed with one recheck before terminal marking
+  (transient CDN 404s), archive "recovery" requires at least one
+  actual file (empty/log-only archive output no longer counts),
+  and a single blocked image in a downloaded thread is a partial
+  download instead of a 5-minute whole-queue pause.
+- **Import flattened the priority queue into normal.** JSON
+  priority/normal split is preserved on import (GUI + CLI);
+  wrong-shaped JSON errors instead of silently importing nothing;
+  invalid lines are counted and reported.
+- **Multi-URL paste dropped all but the first URL per line.**
+  Space-separated URLs on one line all parse now.
+- **Prune/remove could drop dead marks for threads still queued**
+  when a queue was unreadable or its rewrite failed; marks are now
+  kept in that case. Prune dialog/status counts only queued dead
+  threads (stale marks are cleaned silently).
+- **Re-adding a dead thread now rechecks it** (GUI add/import,
+  CLI import, drop-box): the terminal mark is cleared on re-add,
+  and GUI remove forgets status. Previously it stayed skipped
+  forever with no visible reason.
+- **Export/summary could overwrite the monitor's own files**
+  (queue/status/stats); refused now. Unreadable queues error
+  instead of exporting as empty.
+- **GUI options/folder/cycles weren't saved on close**, and accepted
+  cycle values like `1_0`/`+5` silently reset to 0 (run forever) on
+  restart. Settings persist on close and values are normalised;
+  jitter/retries get the same validation dialogs as cycles/rate.
+- **GUI queue edits now take the instance lock**, so they can't race
+  a CLI monitor using the same folder.
+- Deep-nesting JSON (status/import/settings) raised RecursionError
+  tracebacks; parsers now reject it cleanly. Drop-box absorb is
+  size/queue capped and warns on invalid lines; import/add respect
+  the 10,000 queue cap. Unreadable queue on a finite run exits
+  instead of retrying forever; dry-run no longer rests in real time
+  between cycles. Archive fallback stops on disk-full and doesn't
+  hammer remaining archives when rate-limited.
+
+## Low / polish
+- Limit-rate validation: ASCII only, zero and absurd magnitudes
+  rejected (GUI + CLI + settings); invalid rates no longer persist.
+  Strict ASCII numeric parsing for loops/jitter/retries/cycles
+  (no underscores/signs/non-ASCII digits), loops capped at 100,000.
+- Queue filter matches the visible status suffix (`dead`, `ok`);
+  selection survives filter hide/unhide; double-click acts on the
+  clicked row only (empty area opens nothing); Ctrl+E/I/P no longer
+  hijack text editing in entries; small windows keep header + queue
+  header reachable; nonexistent working folder is an error, not
+  empty queues; downloaded-rows cap counts filter-detached rows;
+  export/summary status is running-aware and summary reads fresh
+  state; completion sound only on normal completion, once.
+- Status entries: canonical URL (leading-zero thread ids dedupe),
+  strict last-checked timestamps (garbage/future cleared), ranked
+  cap on load/save so terminal marks survive truncation.
+  `atomic_write` preserves symlinks and file permissions.
+
+## Verification (Linux VM, Windows target)
+- Ruff 0.17.8 clean; `py_compile` clean; Python 3.9 grammar check.
+- `--self-test` 32/32 (4 new). Unit tests: 56 pass (16 new
+  regression tests pinning the bugs above).
+- GUI smoke under Xvfb at 1100x820 and 720x520: suffix filter,
+  selection memory, garbage-cycles theme toggle, double-click row
+  accuracy, prune count, small-window headers, download cap under
+  filter, persist-on-close.
+- Fuzz: 20,000 URL mutations never accept a non-4chan host; 3,000
+  random-corrupt files through status/queue/stats/settings parsers
+  with no tracebacks; dry-run tree-hash identical across monitor,
+  prune, export, import and summary modes.
+- CI steps simulated locally in order (lint, compile, self-test,
+  unit tests); workflow file unchanged.
+
+## Still to verify on Windows (Zohaib)
+- Previous list, plus: first CI run result, completion sound,
+  open-in-browser/folder, native rendering at minimum window size,
+  and dead-marking/re-adding against his real queues.
+
+---
+
 # Polish notes - v1.2.0 (2026-12-18)
 
 Feature + optimization pass. Stdlib only, as before; old settings

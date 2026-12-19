@@ -52,7 +52,7 @@ On Windows, double-click `Start-GUI.vbs`. It launches the GUI through `pythonw.e
 pyw -3 .\4chan-Monitor-GUI.pyw
 ```
 
-Add thread URLs to the normal or priority queue in the window (paste several at once; duplicates across both queues are skipped), choose how many cycles to run (`0` means indefinitely), then select **Start monitoring**. If `gallery-dl` is missing or both queues are empty, the GUI tells you before starting instead of failing silently. Your theme, folder, cycle count and options are remembered for next time. The window sizes itself to the available screen and condenses its layout on shorter displays. While monitoring, new normal URLs are queued for the next cycle. The download panel lists file paths reported by gallery-dl and their actual on-disk sizes, with a running file count and total size; double-click a row (or select it and choose **Open selected**) to open the file. Files appear as gallery-dl reports them, including downloads recovered through archive mirrors and already-downloaded files gallery-dl skips. The full-width status line shows monitor state and download elapsed time without an estimated percentage. The GUI runs the monitor engine in-process, so it does not open a command terminal or launch a second copy of the monitor. Startup or runtime errors are shown directly; runtime details are saved to `4chan-Monitor-GUI.error.log` when possible.
+Add thread URLs to the normal or priority queue in the window (paste several at once, one per line or space-separated; duplicates across both queues are skipped), choose how many cycles to run (`0` means indefinitely), then select **Start monitoring**. If `gallery-dl` is missing or both queues are empty, the GUI tells you before starting instead of failing silently. Your theme, folder, cycle count and options are remembered for next time. The window sizes itself to the available screen and condenses its layout on shorter displays. While monitoring, new normal URLs are queued for the next cycle. The download panel lists file paths reported by gallery-dl and their actual on-disk sizes, with a running file count and total size; double-click a row (or select it and choose **Open selected**) to open the file. Files appear as gallery-dl reports them, including downloads recovered through archive mirrors and already-downloaded files gallery-dl skips. The full-width status line shows monitor state and download elapsed time without an estimated percentage. The GUI runs the monitor engine in-process, so it does not open a command terminal or launch a second copy of the monitor. Startup or runtime errors are shown directly; runtime details are saved to `4chan-Monitor-GUI.error.log` when possible.
 
 To run the command-line version instead:
 
@@ -78,7 +78,7 @@ Downloads are saved wherever gallery-dl is configured to put them. By default th
 | Option              | Description                                                                        |
 | ------------------- | ---------------------------------------------------------------------------------- |
 | `--loops N`         | Run `N` cycles, then exit. `0` means infinite. If omitted, you're asked at startup |
-| `--dry-run`         | Print the `gallery-dl` command for each thread without downloading anything        |
+| `--dry-run`         | Print the `gallery-dl` command for each thread without downloading anything; also previews `--prune-dead`/`--import-queue`/`--export-queue` without writing |
 | `--no-clear`        | Don't clear the terminal between cycles (useful for logs and CI)                   |
 | `--no-pause`        | Don't wait for a key press before exiting                                          |
 | `--no-update-check` | Skip the PyPI update check at startup                                              |
@@ -93,7 +93,7 @@ Downloads are saved wherever gallery-dl is configured to put them. By default th
 | `--status`          | Print the per-thread status table and exit (modifies nothing)                       |
 | `--prune-dead`      | Remove marked dead/archived/unsupported threads from the queues and exit            |
 | `--export-queue PATH`| Export both queues to PATH (`.json` or `.txt`) and exit                            |
-| `--import-queue PATH`| Import URLs from a `.json`/`.txt` queue file into the normal queue and exit        |
+| `--import-queue PATH`| Import a `.json`/`.txt` queue file (JSON priority/normal split is preserved) and exit |
 | `--stop-file PATH`  | Stop gracefully when the specified file exists                                    |
 | `--self-test`       | Run the built-in sanity checks and exit                                            |
 | `--help`            | Show usage information                                                             |
@@ -110,7 +110,7 @@ python 4chan-Monitor.py --self-test
 
 > **Tip:** for unattended runs (services, scheduled tasks), pass `--loops` and `--no-pause` so the script doesn't wait for input at startup or exit. Invalid or negative `--loops` values are rejected (they never silently mean "run forever"), and the exit code is `0` on a clean finish, `1` on a fatal startup error, `2` when no cycle count could be read, and `130` when interrupted with Ctrl+C.
 >
-> **Note:** `--dry-run` modifies nothing at all: no downloads, no queue sanitizing or drop-box merge (drop-box URLs are only previewed), no stats, not even the lock file.
+> **Note:** `--dry-run` modifies nothing at all: no downloads, no queue sanitizing or drop-box merge (drop-box URLs are only previewed), no stats, not even the lock file. Combined with `--prune-dead`, `--import-queue` or `--export-queue` it previews that action instead of performing it. Only one standalone action (`--status`, `--prune-dead`, `--export-queue`, `--import-queue`) may be given per run.
 
 ## Files
 
@@ -147,8 +147,9 @@ Each cycle the monitor:
 | Exit code 0                                                                | Counted as success                                                                                         |
 | Deleted individual image (`404`/`410` warning) in an otherwise live thread | Counted as success (partial download)                                                                      |
 | Output contains `Unsupported URL`                                          | Marked unsupported and skipped (removed only with `--auto-remove-dead`)                                    |
+| Exit code 0, or a `429`/`403` block anywhere in the output                 | Never marked dead: success counts as success, a block is transient and the thread stays queued             |
 | Output contains thread `404`/`410` `HttpError` or `NotFoundError`          | Tries matching 4chan archive mirror(s) once (unless `--no-archive`), then marks the thread archived/dead and skips it in later cycles |
-| Output contains `429`/`403` `HttpError` or `ChallengeError`                | Logged as blocked, pauses 5 minutes, thread stays in the queue                                             |
+| Extractor `429`/`403`/`ChallengeError`, or every image blocked            | Logged as blocked, pauses 5 minutes, thread stays in the queue (one blocked image in a downloaded thread is just a partial download) |
 | Any other failure                                                          | Retried up to 3 times (10 s apart), then logged and kept for the next cycle                                |
 | `gallery-dl` runs longer than 10 minutes                                   | Killed and treated as a failure                                                                            |
 
@@ -230,7 +231,7 @@ A GUI or CLI monitor is already running against that working folder. Stop it fir
 Create `threads_4chan.txt` in the folder you're running from, or drop URLs into `new_4chan.txt`.
 
 **A thread is marked dead but should still be alive**
-Check `failures_4chan.txt` for the reason, and `log_4chan.txt` for the last gallery-dl output. To make the monitor check it again, delete its entry from `thread_status_4chan.json` (or the whole file) while the monitor is stopped.
+Check `failures_4chan.txt` for the reason, and `log_4chan.txt` for the last gallery-dl output. To make the monitor check it again, remove it from the queue and re-add it (GUI, import, or the `new_4chan.txt` drop-box) — re-adding clears the dead mark — or delete its entry from `thread_status_4chan.json` while the monitor is stopped.
 
 ## Development
 

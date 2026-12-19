@@ -28,18 +28,42 @@ def load_module(name, filename):
 monitor = load_module("chan_monitor_core_test", "4chan-Monitor.py")
 
 # The GUI module imports tkinter at module level. CI's setup-python
-# builds (notably 3.9 on ubuntu-24.04) may not ship it, and the apt
-# python3-tk package only covers the system Python. Engine tests must
-# still run there, so a missing tkinter skips GUI-helper tests instead
-# of killing test collection. Any other import error still fails loudly.
+# builds (notably 3.9 on ubuntu-24.04) may not ship a working one, and
+# the apt python3-tk package only covers the system Python. Worse, a
+# present-but-broken _tkinter raises plain ImportError/OSError (missing
+# or incompatible libtk/libtcl shared libraries), not
+# ModuleNotFoundError. Engine tests must still run there, so an
+# unavailable tkinter skips GUI-helper tests instead of killing test
+# collection. Any other GUI import error still fails loudly.
+def _is_tkinter_unavailable(exc):
+    """True if exc means tkinter itself is missing or unusable."""
+    name = getattr(exc, "name", None)
+    if name and (
+        name == "tkinter" or name.startswith("tkinter.")
+        or name == "_tkinter"
+    ):
+        return True
+    if type(exc).__name__ == "TclError":
+        return True
+    if type(exc).__module__.startswith("tkinter"):
+        return True
+    if isinstance(exc, (ImportError, OSError)):
+        message = str(exc).lower()
+        return any(
+            token in message
+            for token in (
+                "tkinter", "_tkinter", "libtk", "libtcl",
+                "tk8.", "tcl8.",
+            )
+        )
+    return False
+
+
 try:
     gui = load_module("chan_monitor_gui_test", "4chan-Monitor-GUI.pyw")
     GUI_IMPORT_ERROR = None
-except ModuleNotFoundError as exc:
-    if exc.name is None or not (
-        exc.name == "tkinter" or exc.name.startswith("tkinter.")
-        or exc.name == "_tkinter"
-    ):
+except Exception as exc:  # noqa: BLE001 - re-raised unless tkinter
+    if not _is_tkinter_unavailable(exc):
         raise
     sys.modules.pop("chan_monitor_gui_test", None)
     gui = None
@@ -48,6 +72,54 @@ except ModuleNotFoundError as exc:
 requires_gui = unittest.skipUnless(
     gui is not None, f"GUI module unavailable: {GUI_IMPORT_ERROR}"
 )
+
+
+class TkinterUnavailableTest(unittest.TestCase):
+    def test_import_failure_variants(self):
+        missing = ModuleNotFoundError(
+            "No module named 'tkinter'", name="tkinter"
+        )
+        self.assertTrue(_is_tkinter_unavailable(missing))
+        broken_lib = ImportError(
+            "libtk8.6.so.0: cannot open shared object file: "
+            "No such file or directory"
+        )
+        self.assertTrue(_is_tkinter_unavailable(broken_lib))
+        undefined = ImportError(
+            "/path/_tkinter.cpython-39-x86_64-linux-gnu.so: "
+            "undefined symbol: Tcl_CreateInterp"
+        )
+        self.assertTrue(_is_tkinter_unavailable(undefined))
+        os_error = OSError("libtcl8.6.so.0: cannot open shared object")
+        self.assertTrue(_is_tkinter_unavailable(os_error))
+
+        class TclError(Exception):
+            pass
+
+        self.assertTrue(
+            _is_tkinter_unavailable(TclError("no display name"))
+        )
+        # Unrelated GUI import errors must still fail loudly.
+        self.assertFalse(
+            _is_tkinter_unavailable(
+                ModuleNotFoundError(
+                    "No module named 'requests'", name="requests"
+                )
+            )
+        )
+        self.assertFalse(
+            _is_tkinter_unavailable(
+                ImportError("cannot import name 'helper' from 'engine'")
+            )
+        )
+        self.assertFalse(
+            _is_tkinter_unavailable(
+                OSError("Permission denied: 4chan-Monitor-GUI.pyw")
+            )
+        )
+        self.assertFalse(
+            _is_tkinter_unavailable(RuntimeError("tkinter exploded"))
+        )
 
 
 class ParseUrlsTest(unittest.TestCase):

@@ -1,3 +1,23 @@
+# Polish notes - v1.2.4 (2026-12-19)
+
+CI fix only (run #4: both Windows jobs and ubuntu-latest/3.12
+passed; ubuntu-24.04/3.9 still failed). No app behaviour change.
+
+- **Broken-tkinter collection crash**: v1.2.3 tolerated a *missing*
+  tkinter (`ModuleNotFoundError`), but a present-but-broken
+  `_tkinter` on the setup-python 3.9 build raises plain
+  `ImportError`/`OSError` instead (missing/incompatible
+  `libtk8.6.so`/`libtcl8.6.so`, undefined symbols), which still
+  killed test collection. The tolerant GUI import now covers any
+  import failure that implicates tkinter/_tkinter/libtk/libtcl or
+  raises `TclError`, skipping the 10 GUI-helper tests while engine
+  tests run; unrelated GUI import errors still fail loudly. The
+  GUI-helper tests never instantiate Tk/widgets, so no display is
+  involved. Simulated locally with missing, broken-library, and
+  TclError-raising tkinter stubs: suite passes with 10 skips each
+  time. A Python 3.9 API audit found no post-3.9 runtime APIs in
+  engine, GUI, or tests.
+
 # Polish notes - v1.2.3 (2026-12-19)
 
 CI fixes only (run #3: windows-latest 3.9/3.12 and
